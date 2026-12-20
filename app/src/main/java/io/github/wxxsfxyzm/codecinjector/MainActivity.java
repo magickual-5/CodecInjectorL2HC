@@ -25,15 +25,18 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * 独立控制 App：一个页面里切换 L2HC 码率与华为原版空间音效，并实时显示
- * 「请求值」「实际生效值」「是否真的在推流」「封包形状」，避免界面显示成功但实际没生效。
+ * 独立控制 App：一个页面里切换 L2HC 码率、链路编码格式（编解码器 / 采样率 / 位深，
+ * 等同开发者选项里的蓝牙编解码器各项）与华为原版空间音效，并实时显示「请求值」
+ * 「实际生效值」「是否真的在推流」「封包形状」，避免界面显示成功但实际没生效。
  *
  * <p>两个关键约定：
  * <ul>
  *   <li>所有发往蓝牙进程的广播都必须 setShareIdentityEnabled(true)，否则蓝牙进程
  *       用 getSentFromPackage() 鉴权时会拒绝，导致控制与状态查询全部失效。</li>
- *   <li>华为耳机在音频流重协商（码率切换、起流、重连）时会把空间音效模式重置，
- *       所以除了用户点按钮，还要在换档/回前台/收到蓝牙进程通知后自动重发 SPP 命令。</li>
+ *   <li>华为耳机的「独立空间音频」由耳机端渲染，但固件只允许在 AAC 下启用
+ *       （官方说明：开启空间音频后音频编解码被自动设为 AAC 且无法修改）。
+ *       所以开启空间音效时 App 先切到 AAC，等链路确认后再下发 SPP 命令；
+ *       关闭空间音效后恢复用户选择的编解码器（默认 L2HC）。</li>
  * </ul>
  */
 public final class MainActivity extends Activity {
@@ -42,6 +45,8 @@ public final class MainActivity extends Activity {
     private static final String ACTION_QUERY = ACTION_PREFIX + "L2HC_QUALITY_QUERY";
     private static final String ACTION_STATE = ACTION_PREFIX + "L2HC_QUALITY_STATE";
     private static final String ACTION_SPATIAL_SET = ACTION_PREFIX + "L2HC_SPATIAL_SET";
+    private static final String ACTION_CODEC_SET = ACTION_PREFIX + "L2HC_CODEC_SET";
+    private static final String ACTION_RATE_SET = ACTION_PREFIX + "L2HC_RATE_SET";
     private static final String EXTRA_KBPS = "kbps";
     private static final String EXTRA_MODE = "mode";
     private static final String EXTRA_LADDER = "ladder";
@@ -52,13 +57,26 @@ public final class MainActivity extends Activity {
     private static final String EXTRA_FRAME_BYTES = "frame_bytes";
     private static final String EXTRA_PACKET_COUNT = "packet_count";
     private static final String EXTRA_SPATIAL = "spatial";
+    private static final String EXTRA_CODEC = "codec";
+    private static final String EXTRA_RATE_HZ = "rate_hz";
+    private static final String EXTRA_CURRENT_CODEC = "current_codec";
+    private static final String EXTRA_CURRENT_RATE_HZ = "current_rate_hz";
+    private static final String EXTRA_CURRENT_BITS = "current_bits";
     private static final String BLUETOOTH_PACKAGE = "com.android.bluetooth";
     private static final long POLL_INTERVAL_MS = 1000L;
+    // 切到 AAC 后等待链路确认的最长时间；超时仍按计划下发 SPP，避免界面卡在「正在写入」。
+    private static final long SPATIAL_AAC_TIMEOUT_MS = 3500L;
 
     private static final String PREFS = "codecinjector_app";
     private static final String PREF_KBPS = "bitrate_kbps";
     private static final String PREF_SPATIAL = "spatial_mode";
+    private static final String PREF_CODEC = "codec_name";
+    private static final String PREF_RATE_HZ = "sample_rate_hz";
     private static final int REQ_BT = 1;
+
+    private static final String CODEC_L2HC = "l2hc";
+    private static final String CODEC_AAC = "aac";
+    private static final int[] RATE_VALUES = {44100, 48000, 88200, 96000};
 
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private final Handler handler = new Handler(Looper.getMainLooper());
@@ -79,11 +97,17 @@ public final class MainActivity extends Activity {
     private TextView status;
     private TextView bitrateNote;
     private TextView spatialResult;
+    private TextView linkState;
     private Button[] bitrateButtons;
     private Button[] spatialButtons;
+    private Button[] codecButtons;
+    private Button[] rateButtons;
+    private Button[] bitsButtons;
 
     private int selectedKbps;
     private int selectedSpatial;
+    private String selectedCodec = CODEC_L2HC;
+    private int selectedRateHz = 96000;
     private int actualKbps;
     private int readbackKbps;
     private int frameBytes;
@@ -98,7 +122,20 @@ public final class MainActivity extends Activity {
     private BroadcastReceiver receiver;
     private boolean receiverRegistered;
     private Runnable pollRunnable;
-    private long lastReassertMs;
+    // 当前实际链路状态（由蓝牙进程状态广播回传）。
+    private String currentCodec = "";
+    private int currentRateHz;
+    private int currentBits;
+    // 已点空间音效、正在等链路切到 AAC 后再下发 SPP 的模式；-1=无。
+    private int pendingSpatialMode = HuaweiSpatial.MODE_UNKNOWN;
+    private final Runnable spatialTimeoutRunnable = new Runnable() {
+        @Override public void run() {
+            if (pendingSpatialMode == HuaweiSpatial.MODE_UNKNOWN) return;
+            final int mode = pendingSpatialMode;
+            pendingSpatialMode = HuaweiSpatial.MODE_UNKNOWN;
+            applySpatialToEarbuds(mode);
+        }
+    };
 
     @Override protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -106,6 +143,9 @@ public final class MainActivity extends Activity {
         prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
         selectedKbps = prefs.getInt(PREF_KBPS, 0);
         selectedSpatial = prefs.getInt(PREF_SPATIAL, HuaweiSpatial.MODE_OFF);
+        String savedCodec = prefs.getString(PREF_CODEC, CODEC_L2HC);
+        selectedCodec = CODEC_AAC.equals(savedCodec) ? CODEC_AAC : CODEC_L2HC;
+        selectedRateHz = prefs.getInt(PREF_RATE_HZ, 96000);
 
         deviceName = findViewById(R.id.device_name);
         requestedBitrate = findViewById(R.id.requested_bitrate);
@@ -117,6 +157,7 @@ public final class MainActivity extends Activity {
         status = findViewById(R.id.status);
         bitrateNote = findViewById(R.id.bitrate_note);
         spatialResult = findViewById(R.id.spatial_result);
+        linkState = findViewById(R.id.link_state);
 
         bitrateButtons = new Button[] {
                 findViewById(R.id.bitrate_adaptive),
@@ -127,6 +168,18 @@ public final class MainActivity extends Activity {
                 findViewById(R.id.spatial_off),
                 findViewById(R.id.spatial_head),
                 findViewById(R.id.spatial_fixed)};
+        codecButtons = new Button[] {
+                findViewById(R.id.codec_l2hc),
+                findViewById(R.id.codec_aac)};
+        rateButtons = new Button[] {
+                findViewById(R.id.rate_44100),
+                findViewById(R.id.rate_48000),
+                findViewById(R.id.rate_88200),
+                findViewById(R.id.rate_96000)};
+        bitsButtons = new Button[] {
+                findViewById(R.id.bits_16),
+                findViewById(R.id.bits_24),
+                findViewById(R.id.bits_32)};
 
         for (int i = 0; i < bitrateButtons.length; ++i) {
             final int target = kbpsValues[i];
@@ -135,6 +188,23 @@ public final class MainActivity extends Activity {
         for (int i = 0; i < spatialButtons.length; ++i) {
             final int mode = spatialValues[i];
             spatialButtons[i].setOnClickListener(v -> setSpatial(mode));
+        }
+        codecButtons[0].setOnClickListener(v -> setCodecChoice(CODEC_L2HC));
+        codecButtons[1].setOnClickListener(v -> setCodecChoice(CODEC_AAC));
+        for (int i = 0; i < rateButtons.length; ++i) {
+            final int hz = RATE_VALUES[i];
+            rateButtons[i].setOnClickListener(v -> setRateChoice(hz));
+        }
+        for (int i = 0; i < bitsButtons.length; ++i) {
+            final int bits = i == 0 ? 16 : (i == 1 ? 24 : 32);
+            bitsButtons[i].setOnClickListener(v -> {
+                // L2HC 协议与 native 编码器固定 24-bit（CIE 位深码固定 BPS24），
+                // 16/32-bit 只作为开发者选项的完整对照展示，点击时说明限制。
+                status.setText(bits == 24
+                        ? "位深：24-bit（当前生效）"
+                        : getString(R.string.bits_fixed_note));
+                render();
+            });
         }
         findViewById(R.id.spatial_refresh).setOnClickListener(v -> refreshSpatialState());
 
@@ -151,6 +221,38 @@ public final class MainActivity extends Activity {
         BroadcastOptions options = BroadcastOptions.makeBasic();
         options.setShareIdentityEnabled(true);
         sendBroadcast(intent, null, options.toBundle());
+    }
+
+    private String effectiveCodec() {
+        // 耳机端独立空间音效只在 AAC 下被固件启用。
+        return selectedSpatial != HuaweiSpatial.MODE_OFF ? CODEC_AAC : selectedCodec;
+    }
+
+    private void sendCodecRequest(String codec) {
+        sendToBluetooth(new Intent(ACTION_CODEC_SET).putExtra(EXTRA_CODEC, codec));
+    }
+
+    private void setCodecChoice(String codec) {
+        selectedCodec = codec;
+        prefs.edit().putString(PREF_CODEC, codec).apply();
+        if (CODEC_L2HC.equals(codec) && selectedSpatial != HuaweiSpatial.MODE_OFF) {
+            // 要 L2HC 就必须先关掉空间音效（它锁 AAC）；setSpatial 会用新的 selectedCodec。
+            setSpatial(HuaweiSpatial.MODE_OFF);
+            return;
+        }
+        render();
+        if (selectedSpatial == HuaweiSpatial.MODE_OFF) sendCodecRequest(codec);
+        status.setText(getString(R.string.codec_sent_note) + "（" + codecLabel(codec) + "）");
+    }
+
+    private void setRateChoice(int hz) {
+        selectedRateHz = hz;
+        prefs.edit().putInt(PREF_RATE_HZ, hz).apply();
+        render();
+        sendToBluetooth(new Intent(ACTION_RATE_SET).putExtra(EXTRA_RATE_HZ, hz));
+        status.setText(getString(R.string.rate_sent_note) + "（" + rateLabel(hz) + "）");
+        // 立即拉一次状态，让用户尽快看到是否生效。
+        sendToBluetooth(new Intent(ACTION_QUERY));
     }
 
     private void setBitrate(int kbps) {
@@ -171,17 +273,36 @@ public final class MainActivity extends Activity {
     private void setSpatial(int mode) {
         selectedSpatial = mode;
         prefs.edit().putInt(PREF_SPATIAL, mode).apply();
+        handler.removeCallbacks(spatialTimeoutRunnable);
         render();
         // 通知 native 让路：非关闭时关掉本模块 Dolby，避免二次处理。
         sendToBluetooth(new Intent(ACTION_SPATIAL_SET)
                 .putExtra(EXTRA_SPATIAL, mode == HuaweiSpatial.MODE_OFF ? 0 : 1));
 
+        if (mode == HuaweiSpatial.MODE_OFF) {
+            pendingSpatialMode = HuaweiSpatial.MODE_UNKNOWN;
+            // 关闭空间音效后恢复用户选的编解码器（默认 L2HC）。
+            sendCodecRequest(effectiveCodec());
+            applySpatialToEarbuds(HuaweiSpatial.MODE_OFF);
+            return;
+        }
+        // 开启空间音效：耳机端渲染固件只在 AAC 下启用，先切 AAC。
+        // 等蓝牙进程状态回报确认 AAC 后再写 SPP，避免重协商过程把命令冲掉。
+        sendCodecRequest(CODEC_AAC);
+        pendingSpatialMode = mode;
+        spatialResult.setText("正在切换到 AAC（耳机端空间音效仅在 AAC 下生效）并写入「"
+                + HuaweiSpatial.label(mode) + "」…");
+        status.setText("空间音效需要 AAC：已请求切到 AAC，确认后自动写入耳机");
+        handler.postDelayed(spatialTimeoutRunnable, SPATIAL_AAC_TIMEOUT_MS);
+    }
+
+    /** 通过 SPP 向耳机写入空间模式并回读确认（在后台线程执行）。 */
+    private void applySpatialToEarbuds(int mode) {
         final BluetoothDevice device = headset;
         if (device == null) {
             spatialResult.setText("未找到已配对的华为耳机，无法下发 SPP 命令");
             return;
         }
-        lastReassertMs = System.currentTimeMillis();
         spatialResult.setText("正在写入 " + HuaweiSpatial.label(mode) + " 并读取耳机确认…");
         executor.execute(() -> {
             final HuaweiSpatial.Result result = HuaweiSpatial.apply(device, mode);
@@ -228,9 +349,21 @@ public final class MainActivity extends Activity {
         for (int i = 0; i < spatialButtons.length; ++i) {
             spatialButtons[i].setSelected(spatialValues[i] == selectedSpatial);
         }
+        String effective = effectiveCodec();
+        codecButtons[0].setSelected(CODEC_L2HC.equals(effective));
+        codecButtons[1].setSelected(CODEC_AAC.equals(effective));
+        for (int i = 0; i < rateButtons.length; ++i) {
+            rateButtons[i].setSelected(RATE_VALUES[i] == selectedRateHz);
+        }
+        // L2HC 固定 24-bit；AAC 下位深由系统决定，界面仍标 24-bit 作为 L2HC 目标值。
+        bitsButtons[0].setSelected(false);
+        bitsButtons[1].setSelected(true);
+        bitsButtons[2].setSelected(false);
+
         requestedBitrate.setText(kbpsLabel(selectedKbps));
         ladderView.setText(ladderText());
         renderStreaming();
+        renderLink();
 
         boolean declared = true;
         if (selectedKbps > 0 && ladder.length > 1) {
@@ -242,6 +375,25 @@ public final class MainActivity extends Activity {
         bitrateNote.setText(declared
                 ? "当前档位在耳机声明范围内；如实际码率不一致，请检查 vendor 配置是否接受该档。"
                 : "所选档位不在耳机声明范围内（超频）。耳机可能拒绝配置或静音，请以「实际码率」为准。");
+    }
+
+    /** 当前链路一行：编解码器 · 采样率 · 位深（实际协商结果，不是请求值）。 */
+    private void renderLink() {
+        if (currentCodec == null || currentCodec.isEmpty()) {
+            linkState.setText(R.string.link_state);
+            return;
+        }
+        StringBuilder out = new StringBuilder("当前链路：").append(currentCodec);
+        if (currentRateHz > 0) out.append(" · ").append(rateLabel(currentRateHz));
+        if (currentBits > 0) out.append(" · ").append(currentBits).append("-bit");
+        if (CODEC_L2HC.equals(currentCodec) && selectedRateHz > 0
+                && currentRateHz > 0 && currentRateHz != selectedRateHz) {
+            out.append("（已选 ").append(rateLabel(selectedRateHz)).append("，待重协商）");
+        }
+        if (selectedSpatial != HuaweiSpatial.MODE_OFF && !CODEC_AAC.equals(currentCodec)) {
+            out.append("（空间音效需 AAC）");
+        }
+        linkState.setText(out.toString());
     }
 
     /** 把「实际码率」「是否真的在出帧」「封包形状」一起呈现，让码率是否生效可判断。 */
@@ -308,6 +460,20 @@ public final class MainActivity extends Activity {
         return kbps == 0 ? "自适应" : kbps + " kbps";
     }
 
+    private static String codecLabel(String codec) {
+        return CODEC_AAC.equals(codec) ? "AAC" : "L2HC";
+    }
+
+    private static String rateLabel(int hz) {
+        switch (hz) {
+            case 44100: return "44.1 kHz";
+            case 48000: return "48.0 kHz";
+            case 88200: return "88.2 kHz";
+            case 96000: return "96.0 kHz";
+            default: return hz > 0 ? (hz / 1000.0) + " kHz" : "未知采样率";
+        }
+    }
+
     private void refreshDevice() {
         headset = HuaweiSpatial.findHeadset(BluetoothAdapter.getDefaultAdapter());
         deviceName.setText(headset == null
@@ -336,11 +502,32 @@ public final class MainActivity extends Activity {
         super.onStart();
         registerReceiver();
         startPolling();
+        pushSavedState();
+    }
+
+    /**
+     * 回到前台时把已保存的编解码器 / 采样率 / 空间模式重新同步给蓝牙进程。
+     * 蓝牙进程比较当前协商结果后对已一致项直接跳过，不会重复触发重协商。
+     */
+    private void pushSavedState() {
+        sendToBluetooth(new Intent(ACTION_SPATIAL_SET)
+                .putExtra(EXTRA_SPATIAL, selectedSpatial == HuaweiSpatial.MODE_OFF ? 0 : 1));
+        sendCodecRequest(effectiveCodec());
+        if (selectedRateHz > 0) {
+            sendToBluetooth(new Intent(ACTION_RATE_SET).putExtra(EXTRA_RATE_HZ, selectedRateHz));
+        }
+        if (selectedSpatial != HuaweiSpatial.MODE_OFF) {
+            // 空间音效已开启：AAC 确认后自动重发一次 SPP 命令（耳机可能重置过模式）。
+            pendingSpatialMode = selectedSpatial;
+            handler.removeCallbacks(spatialTimeoutRunnable);
+            handler.postDelayed(spatialTimeoutRunnable, SPATIAL_AAC_TIMEOUT_MS);
+        }
     }
 
     @Override protected void onStop() {
         super.onStop();
         stopPolling();
+        handler.removeCallbacks(spatialTimeoutRunnable);
         if (receiverRegistered) {
             unregisterReceiver(receiver);
             receiverRegistered = false;
@@ -385,6 +572,10 @@ public final class MainActivity extends Activity {
                     frameBytes = intent.getIntExtra(EXTRA_FRAME_BYTES, 0);
                     packetCount = intent.getIntExtra(EXTRA_PACKET_COUNT, 0);
                     lastFrameMs = intent.getIntExtra(EXTRA_LAST_FRAME_MS, Integer.MAX_VALUE);
+                    String codec = intent.getStringExtra(EXTRA_CURRENT_CODEC);
+                    if (codec != null) currentCodec = codec;
+                    currentRateHz = intent.getIntExtra(EXTRA_CURRENT_RATE_HZ, 0);
+                    currentBits = intent.getIntExtra(EXTRA_CURRENT_BITS, 0);
                     stateReceived = true;
                     // 只在用户尚未主动选档时，用蓝牙进程的 mode 初始化回显。
                     // 一旦用户点过码率，就绝不让这里回写的选择覆盖掉——
@@ -402,6 +593,15 @@ public final class MainActivity extends Activity {
                         }
                     }
                     render();
+                    // 空间音效挂起中：确认链路已到 AAC 后再写 SPP 命令。
+                    if (pendingSpatialMode != HuaweiSpatial.MODE_UNKNOWN
+                            && CODEC_AAC.equals(currentCodec)) {
+                        final int mode = pendingSpatialMode;
+                        pendingSpatialMode = HuaweiSpatial.MODE_UNKNOWN;
+                        handler.removeCallbacks(spatialTimeoutRunnable);
+                        status.setText("链路已切换到 AAC，正在写入耳机空间音效");
+                        applySpatialToEarbuds(mode);
+                    }
                 }
                 // SPATIAL_STATE 仅用于确认蓝牙进程在线，不覆盖用户的操作反馈文案。
             }

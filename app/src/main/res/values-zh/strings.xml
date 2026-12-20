@@ -23,6 +23,25 @@
     <string name="bitrate_960">960 kbps</string>
     <string name="bitrate_note">640 / 960 属于超频档：若耳机只声明 320，码流可能被拒或变静音。请以「实际码率」为准。</string>
 
+    <string name="link_header">L2HC 链路格式（对应开发者选项）</string>
+    <string name="link_hint">编解码器 / 采样率 / 位深，等同开发者选项「蓝牙音频编解码器」里的各项。华为独立空间音效由耳机端渲染，固件只允许在 AAC 下工作：开启空间音效会自动切到 AAC，关闭后恢复 L2HC。</string>
+    <string name="link_codec_label">编解码器</string>
+    <string name="codec_l2hc">L2HC</string>
+    <string name="codec_aac">AAC</string>
+    <string name="link_rate_label">采样率</string>
+    <string name="rate_44100">44.1 kHz</string>
+    <string name="rate_48000">48.0 kHz</string>
+    <string name="rate_88200">88.2 kHz</string>
+    <string name="rate_96000">96.0 kHz</string>
+    <string name="link_bits_label">位深</string>
+    <string name="bits_16">16-bit</string>
+    <string name="bits_24">24-bit</string>
+    <string name="bits_32">32-bit</string>
+    <string name="link_state">当前链路：等待蓝牙进程响应…</string>
+    <string name="bits_fixed_note">L2HC 固定 24-bit 位深（即开发者选项里的 24bit 项），不可更改。</string>
+    <string name="rate_sent_note">采样率请求已发送：L2HC 连接立即重协商，否则切回 L2HC 时生效。</string>
+    <string name="codec_sent_note">编解码器请求已发送：链路将原地重协商。</string>
+
     <string name="spatial_header">华为原版空间音效</string>
     <string name="spatial_hint">经 SPP 写入 2BB4 / feature 18，随后回读耳机状态确认。只有支持「独立空间音频」的机型，在非华为手机上才可能听到头随动效果。</string>
     <string name="spatial_off">关闭</string>

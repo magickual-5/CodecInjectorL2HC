@@ -23,6 +23,25 @@
     <string name="bitrate_960">960 kbps</string>
     <string name="bitrate_note">640 / 960 are overclock tiers: if the earbud only declares 320, the stream may be rejected or go silent.</string>
 
+    <string name="link_header">L2HC link format (developer options)</string>
+    <string name="link_hint">Codec, sample rate and bit depth — the same entries as the Bluetooth codec settings in developer options. Earbud-side spatial audio only works on AAC, so turning spatial audio on switches the link to AAC and turning it off restores L2HC.</string>
+    <string name="link_codec_label">Codec</string>
+    <string name="codec_l2hc">L2HC</string>
+    <string name="codec_aac">AAC</string>
+    <string name="link_rate_label">Sample rate</string>
+    <string name="rate_44100">44.1 kHz</string>
+    <string name="rate_48000">48.0 kHz</string>
+    <string name="rate_88200">88.2 kHz</string>
+    <string name="rate_96000">96.0 kHz</string>
+    <string name="link_bits_label">Bit depth</string>
+    <string name="bits_16">16-bit</string>
+    <string name="bits_24">24-bit</string>
+    <string name="bits_32">32-bit</string>
+    <string name="link_state">Current link: waiting for the Bluetooth process…</string>
+    <string name="bits_fixed_note">L2HC is fixed at 24-bit (the 24-bit entry in developer options); bit depth cannot be changed.</string>
+    <string name="rate_sent_note">Sample rate request sent — renegotiates immediately on L2HC, otherwise applies when L2HC resumes.</string>
+    <string name="codec_sent_note">Codec request sent — the link renegotiates in place.</string>
+
     <string name="spatial_header">Huawei original spatial audio</string>
     <string name="spatial_hint">Writes 2BB4 / feature 18 over SPP, then reads the earbud state back. Only Unlimited-spatial-audio models render head tracking on non-Huawei phones.</string>
     <string name="spatial_off">Off</string>

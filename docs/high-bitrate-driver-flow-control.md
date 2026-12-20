@@ -48,8 +48,13 @@ if (fixed_queue_length(tx_audio_queue) + frames_n >
    - `tx_queue_len + emitted >= 24`（`kTxQueueHardLimit`）：主动丢弃当前帧——
      `Packetizer::skip()` 不分配、不入队，但推进 RTP 时间戳并计数（`skipped_`）。
      耳机看到 10 ms 缺口会做丢帧隐藏，而不是让栈清掉 300 ms；栈的队列永远到不了 28。
-   - `tx_queue_len >= 6`（`kTxQueueSoftLimit`）：本轮不再补发多帧，只发 1 帧，让
-     生产端（≤100 帧/秒）低于消费端，把积压排空。阈值 24 给栈留 3~4 帧余量。
+     阈值 24 给栈留 4 帧（40 ms）余量。
+   - ~~`tx_queue_len >= 6`（`kTxQueueSoftLimit`）：本轮只发 1 帧~~ —— **已回退**。
+     本 ROM 的音频 tick 实测只有约 92 次/秒（每约 13 tick 有一个 19 ms 空档），
+     RTP 时钟要维持 100 帧/秒必须靠每个被漏掉的 tick 补发第 2 帧；
+     压到「1 帧/tick」后 RTP 只有约 92 帧/秒，耳机 jitter buffer 每秒净流失约 8 帧
+     （80 ms），几秒内必然抽空，表现为 640 仍周期性断一下。队列堆积只能由硬上限
+     （24 帧）丢帧吸收，不能靠牺牲补帧来压。
 2. **补帧收敛**：`kMaxDuePerTick` 从 4 降到 2；`pacing_clock` 按
    `emitted + dropped`（已处理的 slot 数）推进，护栏丢弃的帧同样消耗一个 10 ms 槽；
    长停顿重锚时 `pacing_clock` 回退一个 slot，循环末尾统一推进正好落到 `now`。
@@ -59,12 +64,16 @@ if (fixed_queue_length(tx_audio_queue) + frames_n >
 4. **遥测**（每 1024 帧一行，`logcat -s CodecInjector`）：
    - `l2hc_peer_link`：`a` 位0=EDR、位1=对端声明 3 Mbps EDR；`b`=stream_mtu。
    - `l2hc_encode_time`：`a`=窗口内平均编码微秒/帧，`b`=最慢一帧。
-   - `l2hc_transport`：`a`=窗口内 `tx_audio_queue` 峰值，`b`=累计主动丢帧数。
+   - `l2hc_transport`：`a`=本窗口（约 1024 帧）实际发出的帧数（应约 1024 ≈ 100 帧/秒），
+     `b`=本窗口护栏主动丢弃的帧数（健康时应为 0）。
+   - `l2hc_queue_peak`：`a`=窗口内 `tx_audio_queue` 峰值，`b`=累计主动丢帧数。
    - 原有 `pacing`、`l2hc_frame_shape`、`l2hc_emit_error`、`l2hc_bitrate` 保留。
 
 ## 4. 真机判读
 
-- `l2hc_transport` 的 `a` 长期贴近 24 且有 `b` 增长：链路/控制器吞吐确实低于码率，
+- `l2hc_transport` 的 `a` 明显小于 1024：tick 漏拍或编码/入队跟不上，RTP 时钟在流失，
+  耳机 jitter buffer 迟早抽空；`b` 增长说明队列撞到 24 帧硬上限，链路吞吐不足。
+- `l2hc_queue_peak` 的 `a` 长期贴近 24 且有 `b` 增长：链路/控制器吞吐确实低于码率，
   此时是丢 10 ms 帧保持连续，而不是 300 ms 静默；若 `l2hc_peer_link` 位1=0，说明
   链路只有 2 Mbps EDR，960 kbps（约 75% 占空比）在重传下没有余量，属于硬件上限。
 - `l2hc_encode_time` 的 `b` 接近 10000：编码逼近 10 ms 预算，会推高迟到 tick 与补帧。
@@ -72,7 +81,8 @@ if (fixed_queue_length(tx_audio_queue) + frames_n >
   `TX queue buffer size now=`、`Dropped media packet; congested`、
   `ignore AVDT_SCB_API_WRITE_REQ_EVT`、`UNDERFLOW: ONLY READ`。
 - 正常运行应看到：`pacing` 的 `a` 多数为 1、`catchup` 很小；`l2hc_frame_shape`
-  640 档约 800 B、960 档约 1200 B 且包数恒为 1；`l2hc_transport` 的 `b` 不增长。
+  640 档约 800 B、960 档约 1200 B 且包数恒为 1；`l2hc_transport` 的 `a≈1024`、`b=0`；
+  `l2hc_queue_peak` 的 `b` 不增长。
 
 ## 5. 测试
 

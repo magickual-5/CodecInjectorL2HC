@@ -61,6 +61,19 @@ final class L2hcSettingsQualityBridge {
     static final String ACTION_SPATIAL_STATE =
             "io.github.wxxsfxyzm.codecinjector.action.L2HC_SPATIAL_STATE";
     static final String EXTRA_SPATIAL = "spatial";
+    // 独立 App 把开发者选项里的「蓝牙音频编解码器 / 采样率 / 位深」搬到界面：
+    // ACTION_CODEC_SET 选择编解码器（"l2hc" / "aac"），ACTION_RATE_SET 选择采样率（Hz）。
+    // 蓝牙进程用标准 setCodecConfigPreference 重协商，与开发者选项走同一条框架路径。
+    static final String ACTION_CODEC_SET =
+            "io.github.wxxsfxyzm.codecinjector.action.L2HC_CODEC_SET";
+    static final String ACTION_RATE_SET =
+            "io.github.wxxsfxyzm.codecinjector.action.L2HC_RATE_SET";
+    static final String EXTRA_CODEC = "codec";
+    static final String EXTRA_RATE_HZ = "rate_hz";
+    // 状态回传里带上当前实际协商结果，供 App 高亮与显示。
+    static final String EXTRA_CURRENT_CODEC = "current_codec";       // "L2HC"/"AAC"/...
+    static final String EXTRA_CURRENT_RATE_HZ = "current_rate_hz";   // 0=未知
+    static final String EXTRA_CURRENT_BITS = "current_bits";         // 0=未知，16/24/32
 
     // role 与 native 的 DisplayRole 对齐。
     private static final int ROLE_ADAPTIVE = 0;

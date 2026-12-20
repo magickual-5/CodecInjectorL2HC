@@ -83,14 +83,16 @@ constexpr uint32_t kFallbackBitrate = 320;
 // 落后于 100 帧/秒的生产端，队列就会一路涨到 28 然后整队清空 ——
 // 听感正是「每几秒断一下」（640）或「几乎无法使用」（960）。
 //
-// 驱动层能做的：不把 28 帧的命运交给栈的一次性 flush，而是自己按水位限流。
+// 驱动层自己按水位限流。
 //   - kTxQueueHardLimit：队列到这个深度就丢弃当前帧（推进 RTP 时间戳，让耳机做
-//     10 ms 丢帧隐藏），栈的 enqueue 永远不越界，永远不会触发整队清空；
-//   - kTxQueueSoftLimit：队列已经明显堆积时不再单次补发多帧，避免把突发一次性
-//     灌进 L2CAP/AVDT 窗口（bta_av_data_path 的 a2dp_list 超过 3 个也会直接丢包）。
+//     10 ms 丢帧隐藏），栈的 enqueue 永远不越界，永远不会触发整队清空。
+//   - kMaxDuePerTick：单次回调最多按墙钟补发 2 帧。注意绝不能因为队列深就
+//     「每 tick 只发 1 帧」：本 ROM 音频 tick 实测约 92 次/秒，必须靠每隔若干
+//     tick 的一次 2 帧补发才能维持 100 帧/秒；强行压到 1 帧/tick 会让 RTP 时钟
+//     只有约 92 帧/秒，耳机 jitter buffer 每秒净流失约 80 ms，几秒后必然断音
+//     （这正是 640 仍周期性断续的来源）。队列过深由硬上限护栏丢帧吸收。
 // 阈值 24 给栈留 4 帧（40 ms）余量；默认 28。
 constexpr uint32_t kTxQueueHardLimit = 24;
-constexpr uint32_t kTxQueueSoftLimit = 6;
 // 单次回调最多补发 2 帧（原为 4）。960 档一帧 1201 B、栈还要拆 2 片，
 // 4 帧补发 = 8 个 AVDTP 写请求瞬时灌入，远超 bta_av 的 a2dp_list 缓冲。
 constexpr uint32_t kMaxDuePerTick = 2;
@@ -236,6 +238,8 @@ uint32_t dropped_frames;      // 累计被水位护栏主动丢弃的帧数（�
 uint64_t encode_us_total;     // 窗口内 vendor_encode 耗时合计（微秒）
 uint32_t encode_us_samples;   // 窗口内编码次数
 uint32_t max_encode_us;       // 窗口内单帧编码最大耗时（微秒）
+uint32_t window_emitted;      // 本遥测窗口内实际发出的帧数
+uint32_t window_dropped;      // 本遥测窗口内护栏主动丢弃的帧数
 
 void reset() {
     pcm_fill = 0;
@@ -257,6 +261,8 @@ void reset() {
     encode_us_total = 0;
     encode_us_samples = 0;
     max_encode_us = 0;
+    window_emitted = 0;
+    window_dropped = 0;
     packets.reset();
 }
 
@@ -461,10 +467,10 @@ void send_frames(uint64_t /*timestamp_us*/) {
     }
     if (due == 0) return;
     if (due > kMaxDuePerTick) due = kMaxDuePerTick;  // 限制单次回调的补帧量
-    // 队列开始堆积时放弃补帧（只发 1 帧）：高码率下 2~4 帧补发会一次性把多个
-    // AVDTP 分片灌进 L2CAP 5 包窗口 / bta_av a2dp_list（>3 直接丢包）。
-    // 没补上的 slot 留在 pacing_clock 欠账里，等队列排空再以每次 ≤2 帧追回。
-    if (due > 1 && tx_queue_len >= kTxQueueSoftLimit) due = 1;
+    // 注意：这里不要再加「队列偏高就只发 1 帧」的软限流。tick 只有约 92 次/秒，
+    // 压到 1 帧/tick 等于把生产速率降到 92 帧/秒，RTP 时钟跟不上 100 帧/秒，
+    // 耳机 jitter buffer 每秒净流失约 8 帧，几秒内必然抽空 → 周期性断音。
+    // 队列堆积只能靠下面的硬上限（kTxQueueHardLimit）丢帧吸收。
 
     uint32_t emitted = 0;
     uint32_t dropped = 0;
@@ -489,6 +495,7 @@ void send_frames(uint64_t /*timestamp_us*/) {
             packets.skip(frame_samples);
             ++dropped;
             ++dropped_frames;
+            ++window_dropped;
             continue;
         }
 
@@ -519,6 +526,7 @@ void send_frames(uint64_t /*timestamp_us*/) {
         packets.commit();
         skipped_frames = 0;  // 恢复出帧，清掉连续失败计数
         ++emitted;
+        ++window_emitted;
         __atomic_store_n(&g_last_emit_us, now_us(), __ATOMIC_RELAXED);
     }
 
@@ -542,11 +550,18 @@ void send_frames(uint64_t /*timestamp_us*/) {
             const int avg_us = encode_us_samples
                     ? static_cast<int>(encode_us_total / encode_us_samples) : 0;
             info("l2hc_encode_time", avg_us, static_cast<int>(max_encode_us));
-            // 传输水位：a=窗口内 tx_audio_queue 峰值, b=累计主动丢帧数。
+            // 传输速率：a=本窗口(约 1024 帧)实际发出的帧数, b=本窗口护栏主动丢弃的帧数。
+            // 健康状态应为 a≈1024（≈100 帧/秒）、b=0。a 明显小于 1024 说明 tick 或
+            // 编码/入队跟不上；b>0 说明空口消费慢于码率，队列撞到了 24 帧硬上限。
+            info("l2hc_transport", static_cast<int>(window_emitted),
+                 static_cast<int>(window_dropped));
+            // 队列峰值：a=窗口内 tx_audio_queue 峰值, b=累计主动丢帧数。
             // 峰值长期贴近 24 ⇒ 空口/控制器吞吐低于码率，链路成为瓶颈；
             // 峰值接近 0 而仍有丢帧 ⇒ 时间戳/解码侧问题，另查。
-            info("l2hc_transport", static_cast<int>(tx_queue_high),
+            info("l2hc_queue_peak", static_cast<int>(tx_queue_high),
                  static_cast<int>(dropped_frames));
+            window_emitted = 0;
+            window_dropped = 0;
             tx_queue_high = tx_queue_len;
             encode_us_total = 0;
             encode_us_samples = 0;

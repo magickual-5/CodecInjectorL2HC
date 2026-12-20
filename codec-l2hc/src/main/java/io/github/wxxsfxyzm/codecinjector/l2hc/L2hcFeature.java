@@ -48,6 +48,13 @@ public final class L2hcFeature implements CodecFeature {
     private static final String APP_PACKAGE = "io.github.wxxsfxyzm.codecinjector";
     private static volatile int qualityMode;
     private static volatile int spatialMode;
+    // 当前生效的链路状态（编解码器名 / 采样率 Hz / 位深 bit），由 codec 回调更新，
+    // broadcastState 原样回传给 App 做高亮与显示。
+    private static volatile String currentCodecName = "";
+    private static volatile int currentRateHz;
+    private static volatile int currentBits;
+    // 最近一次 onBluetooth 的 host，供 App 的编解码器/采样率请求直接重协商。
+    private static volatile BluetoothHost hostRef;
     // 蓝牙进程内共享的 Prefs：码率与采样率偏好都从它恢复，也由它写回。
     private static volatile SharedPreferences prefs;
     // 原作者的 SSC/AELD feature 通过 Prefs 把各自的 per-codec 控制持久化在
@@ -533,10 +540,177 @@ public final class L2hcFeature implements CodecFeature {
         broadcastState(context);
     }
 
+    /** 把一次 codec 协商结果同步到静态字段，broadcastState 用它回显当前链路。 */
+    private static void updateLinkState(BluetoothCodecConfig config) {
+        if (config == null) return;
+        if (CODEC.matches(config)) {
+            currentCodecName = "L2HC";
+        } else {
+            int type = config.getCodecType();
+            if (type == BluetoothCodecConfig.SOURCE_CODEC_TYPE_AAC) currentCodecName = "AAC";
+            else if (type == BluetoothCodecConfig.SOURCE_CODEC_TYPE_SBC) currentCodecName = "SBC";
+            else currentCodecName = "0x" + Integer.toHexString(type);
+        }
+        currentRateHz = highestRateHz(config.getSampleRate());
+        int bits = config.getBitsPerSample();
+        if ((bits & BluetoothCodecConfig.BITS_PER_SAMPLE_32) != 0) currentBits = 32;
+        else if ((bits & BluetoothCodecConfig.BITS_PER_SAMPLE_24) != 0) currentBits = 24;
+        else if ((bits & BluetoothCodecConfig.BITS_PER_SAMPLE_16) != 0) currentBits = 16;
+        else currentBits = 0;
+    }
+
+    private static BluetoothCodecConfig findSelectable(BluetoothCodecStatus status, int codecType) {
+        if (status == null) return null;
+        for (BluetoothCodecConfig candidate : status.getCodecsSelectableCapabilities()) {
+            if (candidate.getCodecType() == codecType) return candidate;
+        }
+        return null;
+    }
+
+    private static BluetoothCodecConfig findSelectableL2hc(BluetoothCodecStatus status) {
+        if (status == null) return null;
+        for (BluetoothCodecConfig candidate : status.getCodecsSelectableCapabilities()) {
+            if (CODEC.matches(candidate)) return candidate;
+        }
+        return null;
+    }
+
+    /**
+     * App 请求切换编解码器（"l2hc" / "aac"）：与开发者选项的「蓝牙音频编解码器」同一个
+     * 框架 API（setCodecConfigPreference），由栈走标准重协商，不碰 AVDTP 链路。
+     * 空间音效（耳机端独立渲染）要求 AAC，App 会在开启空间音效时请求 "aac"。
+     */
+    private static void applyCodecRequest(Context context, String codec) {
+        BluetoothHost host = hostRef;
+        if (host == null) return;
+        final boolean wantAac = "aac".equalsIgnoreCase(codec);
+        final boolean wantL2hc = "l2hc".equalsIgnoreCase(codec);
+        if (!wantAac && !wantL2hc) {
+            log("stage=l2hc_codec ignore_unknown=" + codec);
+            broadcastState(context);
+            return;
+        }
+        try {
+            BluetoothDevice device = host.activeDevice();
+            if (device == null) {
+                log("stage=l2hc_codec no_active_device target=" + codec);
+                broadcastState(context);
+                return;
+            }
+            BluetoothCodecStatus status = host.codecStatus(device);
+            BluetoothCodecConfig current = status == null ? null : status.getCodecConfig();
+            if (current != null) updateLinkState(current);
+            if (wantAac) {
+                if (current != null && current.getCodecType()
+                        == BluetoothCodecConfig.SOURCE_CODEC_TYPE_AAC) {
+                    log("stage=l2hc_codec already=AAC");
+                    broadcastState(context);
+                    return;
+                }
+                BluetoothCodecConfig candidate =
+                        findSelectable(status, BluetoothCodecConfig.SOURCE_CODEC_TYPE_AAC);
+                if (candidate == null) {
+                    log("stage=l2hc_codec no_aac_candidate addr=" + device.getAddress());
+                    broadcastState(context);
+                    return;
+                }
+                host.setCodecConfigPreference(device, BluetoothHost.codecConfig(
+                        candidate, BluetoothCodecConfig.SAMPLE_RATE_48000));
+                log("stage=l2hc_codec switch target=AAC addr=" + device.getAddress());
+            } else {
+                if (current != null && CODEC.matches(current)) {
+                    log("stage=l2hc_codec already=L2HC");
+                    broadcastState(context);
+                    return;
+                }
+                BluetoothCodecConfig candidate = findSelectableL2hc(status);
+                if (candidate == null) {
+                    log("stage=l2hc_codec no_l2hc_candidate addr=" + device.getAddress());
+                    broadcastState(context);
+                    return;
+                }
+                int hz = savedRateHz();
+                if (hz == 0) hz = 48000;
+                host.setCodecConfigPreference(device, BluetoothHost.codecConfig(
+                        candidate, sampleRateBit(hz)));
+                log("stage=l2hc_codec switch target=L2HC hz=" + hz
+                        + " addr=" + device.getAddress());
+            }
+        } catch (Throwable error) {
+            log("stage=l2hc_codec error=" + error);
+        }
+        broadcastState(context);
+    }
+
+    /**
+     * App 请求切换 L2HC 采样率（等同开发者选项的「采样率」下拉）：写 native 偏好 + Prefs，
+     * 若当前正是 L2HC 连接则用 setCodecConfigPreference 带目标采样率触发重协商
+     * （与开发者选项同路径：框架 reconfig + native session_restart 让 port rate 跟随）。
+     */
+    private static void applyRateRequest(Context context, int rateHz) {
+        if (rateHz != 44100 && rateHz != 48000 && rateHz != 88200 && rateHz != 96000) {
+            log("stage=l2hc_rate ui_set_invalid=" + rateHz);
+            broadcastState(context);
+            return;
+        }
+        setRatePreference(rateHz);
+        BluetoothHost host = hostRef;
+        if (host == null) {
+            broadcastState(context);
+            return;
+        }
+        try {
+            BluetoothDevice device = host.activeDevice();
+            if (device == null) {
+                log("stage=l2hc_rate ui_set hz=" + rateHz + " no_active_device=1");
+                broadcastState(context);
+                return;
+            }
+            BluetoothCodecStatus status = host.codecStatus(device);
+            BluetoothCodecConfig current = status == null ? null : status.getCodecConfig();
+            if (current != null) updateLinkState(current);
+            if (current == null || !CODEC.matches(current)) {
+                // 当前不是 L2HC（例如 AAC 下开空间音效）：只保存偏好，切回 L2HC 时生效。
+                log("stage=l2hc_rate ui_set hz=" + rateHz + " stored_only=1 codec="
+                        + currentCodecName);
+                broadcastState(context);
+                return;
+            }
+            if (highestRateHz(current.getSampleRate()) == rateHz) {
+                log("stage=l2hc_rate ui_set hz=" + rateHz + " already=1");
+                broadcastState(context);
+                return;
+            }
+            BluetoothCodecConfig candidate = findSelectableL2hc(status);
+            if (candidate == null) {
+                log("stage=l2hc_rate ui_set hz=" + rateHz + " no_candidate=1");
+                broadcastState(context);
+                return;
+            }
+            host.setCodecConfigPreference(device, BluetoothHost.codecConfig(
+                    candidate, sampleRateBit(rateHz)));
+            log("stage=l2hc_rate ui_set hz=" + rateHz + " addr=" + device.getAddress());
+        } catch (Throwable error) {
+            log("stage=l2hc_rate ui_set_error=" + error);
+        }
+        broadcastState(context);
+    }
+
     /** 把当前档位 + 显示档位表（role/kbps 对）发给 Settings 与独立 App，供两处 UI 回显。 */
     private static void broadcastState(Context context) {
         BroadcastOptions options = BroadcastOptions.makeBasic();
         options.setShareIdentityEnabled(true);
+        // 状态查询顺便刷新一次当前链路：蓝牙进程刚启动还没有 codec 回调时也能回显。
+        if (currentCodecName.isEmpty() && hostRef != null) {
+            try {
+                BluetoothDevice active = hostRef.activeDevice();
+                if (active != null) {
+                    BluetoothCodecStatus st = hostRef.codecStatus(active);
+                    if (st != null) updateLinkState(st.getCodecConfig());
+                }
+            } catch (Throwable ignored) {
+            }
+        }
         int[] ladder = L2hcNative.nativeDisplayEntries();
         // 实际生效码率与请求档位分开上报：选了 960 但 vendor 拒绝配置时，
         // 界面必须如实显示仍在 320，而不是假装「已生效」。
@@ -586,7 +760,10 @@ public final class L2hcFeature implements CodecFeature {
                     .putExtra(L2hcSettingsQualityBridge.EXTRA_READBACK_KBPS, readbackKbps)
                     .putExtra(L2hcSettingsQualityBridge.EXTRA_LAST_FRAME_MS, lastFrameMs)
                     .putExtra(L2hcSettingsQualityBridge.EXTRA_FRAME_BYTES, frameBytes)
-                    .putExtra(L2hcSettingsQualityBridge.EXTRA_PACKET_COUNT, packetCount);
+                    .putExtra(L2hcSettingsQualityBridge.EXTRA_PACKET_COUNT, packetCount)
+                    .putExtra(L2hcSettingsQualityBridge.EXTRA_CURRENT_CODEC, currentCodecName)
+                    .putExtra(L2hcSettingsQualityBridge.EXTRA_CURRENT_RATE_HZ, currentRateHz)
+                    .putExtra(L2hcSettingsQualityBridge.EXTRA_CURRENT_BITS, currentBits);
             context.sendBroadcast(state, null, options.toBundle());
             Intent spatial = new Intent(L2hcSettingsQualityBridge.ACTION_SPATIAL_STATE)
                     .setPackage(target)
@@ -699,6 +876,7 @@ public final class L2hcFeature implements CodecFeature {
     }
 
     private static void registerQuality(BluetoothHost host) {
+        hostRef = host;
         // Echo1 audio-SDP 握手默认开启：没有它耳机永远不会提供 L2HC，
         // 协商就回落到 AAC。
         L2hcNative.nativeSetEchoEnabled(true);
@@ -822,7 +1000,14 @@ public final class L2hcFeature implements CodecFeature {
         };
         host.addCodecListener((device, status) -> {
             BluetoothCodecConfig current = status == null ? null : status.getCodecConfig();
-            if (current == null || !CODEC.matches(current)) return;
+            if (current == null) return;
+            updateLinkState(current);
+            if (!CODEC.matches(current)) {
+                // AAC/其它 codec 的变化也要回传：App 用 current_codec 判断
+                // 「空间音效请求的 AAC 是否已生效」并高亮当前编解码器/采样率。
+                broadcastState(host.context);
+                return;
+            }
             // 协商完成后把真实阶梯同步给 Settings，让开发者选项显示真实 kbps。
             broadcastState(host.context);
             if (rateTask[0] != null) host.handler.removeCallbacks(rateTask[0]);
@@ -835,6 +1020,8 @@ public final class L2hcFeature implements CodecFeature {
         filter.addAction(L2hcSettingsQualityBridge.ACTION_QUERY);
         filter.addAction(L2hcSettingsQualityBridge.ACTION_SPATIAL_SET);
         filter.addAction(L2hcSettingsQualityBridge.ACTION_SPATIAL_QUERY);
+        filter.addAction(L2hcSettingsQualityBridge.ACTION_CODEC_SET);
+        filter.addAction(L2hcSettingsQualityBridge.ACTION_RATE_SET);
         host.context.registerReceiver(new BroadcastReceiver() {
             @Override public void onReceive(Context ctx, Intent intent) {
                 // Settings（开发者选项）和独立 App 都可控制；其余拒绝。
@@ -857,6 +1044,16 @@ public final class L2hcFeature implements CodecFeature {
                     int kbps = intent.getIntExtra(L2hcSettingsQualityBridge.EXTRA_KBPS, 0);
                     // 直接按 kbps 下发，不再经「显示表 -> mode 索引」间接映射。
                     applyKbps(ctx, kbps, prefs);
+                    return;
+                }
+                if (L2hcSettingsQualityBridge.ACTION_CODEC_SET.equals(action)) {
+                    applyCodecRequest(ctx,
+                            intent.getStringExtra(L2hcSettingsQualityBridge.EXTRA_CODEC));
+                    return;
+                }
+                if (L2hcSettingsQualityBridge.ACTION_RATE_SET.equals(action)) {
+                    applyRateRequest(ctx,
+                            intent.getIntExtra(L2hcSettingsQualityBridge.EXTRA_RATE_HZ, 0));
                     return;
                 }
                 if (L2hcSettingsQualityBridge.ACTION_QUERY.equals(action)) {
