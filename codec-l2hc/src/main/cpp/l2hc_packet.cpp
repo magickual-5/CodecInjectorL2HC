@@ -86,6 +86,7 @@ bool Packetizer::emit(const uint8_t* frame, size_t size, uint32_t pcm_bytes,
         ++enqueue_fail_;
         return false;
     }
+    ++enqueue_ok_;
     last_packet_count_ = static_cast<uint32_t>(enqueue_ok_ - before);
     pending_samples_ = frame_samples;
     return true;

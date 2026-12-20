@@ -84,4 +84,12 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Run native host tests
-        run: bash scripts/host-tests.sh
+        run: |
+          set -o pipefail
+          bash scripts/host-tests.sh 2>&1 | tee /tmp/host.log || status=$?
+          if [ "${status:-0}" -ne 0 ]; then
+            grep -n -E "FAIL|error:|Assertion|runtime error|UndefinedBehavior|AddressSanitizer|SUMMARY" /tmp/host.log | head -40 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit 1
+          fi
