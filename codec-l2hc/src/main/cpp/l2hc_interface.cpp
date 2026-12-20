@@ -187,6 +187,32 @@ uint32_t bitrate_for_mode(uint32_t mode) {
 constexpr uint32_t kMaxPcmBytes = 960 * 2 * 3;
 alignas(8) uint8_t pcm[kMaxPcmBytes + 64];
 uint32_t pcm_fill;
+// 手机端空间渲染工作缓冲：int32 Q8.23 立体声（与 SSC/AAC-ELD 的 Dolby 阶段输入格式一致）。
+constexpr uint32_t kMaxSpatialFrames = 960;
+alignas(8) int32_t spatial_pcm[kMaxSpatialFrames * 2];
+
+// 手机端 Dolby 空间渲染（2026-12-20）：L2HC 读到的 PCM 是 packed 24-bit 小端立体声，
+// 符号扩展成 int32 后正好落在 Q8.23 满幅（±2^23），交给 port::spatial() 阶段处理
+// 再压回 24-bit。阶段未运行时（mode=0）零开销直接返回。
+// 头部朝向由耳机 IMU 经 43/89 → PoseLink → NativeBridge.setYaw/setPitch 写入该阶段。
+void spatialize_pcm(uint32_t frames) {
+    if (frames == 0 || frames > kMaxSpatialFrames || !port::spatial().running()) return;
+    const uint32_t samples = frames * 2;
+    for (uint32_t i = 0; i < samples; ++i) {
+        const uint8_t* b = pcm + i * 3;
+        spatial_pcm[i] = static_cast<int32_t>(b[0]) |
+                         (static_cast<int32_t>(b[1]) << 8) |
+                         (static_cast<int32_t>(static_cast<int8_t>(b[2])) << 16);
+    }
+    port::spatial().process(spatial_pcm, frames);
+    for (uint32_t i = 0; i < samples; ++i) {
+        const int32_t v = spatial_pcm[i];
+        uint8_t* b = pcm + i * 3;
+        b[0] = static_cast<uint8_t>(v);
+        b[1] = static_cast<uint8_t>(v >> 8);
+        b[2] = static_cast<uint8_t>(v >> 16);
+    }
+}
 
 Read read_pcm;
 Enqueue enqueue;
@@ -352,6 +378,7 @@ void guard_evaluate(uint64_t now) {
 }
 
 void cleanup() {
+    spatial::on_stream_stop();
     vendor_close();
     read_pcm = nullptr;
     enqueue = nullptr;
@@ -413,7 +440,7 @@ void init(const port::PeerParams* peer, void* codec, Read read, Enqueue write) {
     packets = Packetizer(mtu, allocate, write);
     // 华为原版空间音效：mode>=1 关闭本模块 Dolby，mode>=2 在码流开始前
     // 重发用户抓包得到的 Hiecho 命令帧。默认 mode=0 时是空操作。
-    spatial::on_stream_start();
+    spatial::on_stream_start(sample_rate, frame_samples);
     port::note_l2hc_encoder_rate(sample_rate);
     // 每个会话从档位的基准速率起步；自适应沿最高档向下走，固定档原地不动。
     //
@@ -498,6 +525,9 @@ void send_frames(uint64_t /*timestamp_us*/) {
             ++window_dropped;
             continue;
         }
+
+        // 手机端空间渲染：仅在 Dolby 阶段运行时转换（L2HC 链路不切 AAC）。
+        spatialize_pcm(frame_samples);
 
         alignas(8) uint8_t out[kMaxFrameBytes];
         const uint64_t enc_begin = now_us();

@@ -121,3 +121,12 @@ App 写入的 `2BB4 / feature 18` + `0B` 命令在 L2HC 下同样被耳机回读
 （点头接听/摇头拒接），与空间音频无关，已移除发送；并且「切完 AAC 立刻写 SPP」「onStop 断开
 SPP 会话」「缺回读校对」三个问题会让耳机侧模式被冲掉或中断。修复细节、43/88+43/89 头姿实时
 读数与验收步骤见 `docs/spatial-head-tracking-aac-fix.md`。
+
+
+---
+
+## 2026-12-20 最终结论：废弃自动切 AAC，改为 L2HC 手机端渲染
+
+自动切 AAC 在本 ROM 上会冻结 A2DP（耳机无声、选什么都无效），且耳机端独立空间音频在
+L2HC 下不生效。现已删除自动切 AAC，空间音效与头部追踪改由手机端 Dolby 阶段 + 耳机 IMU
+头姿在 L2HC 下实现，详见 `docs/l2hc-phone-side-spatial.md`。

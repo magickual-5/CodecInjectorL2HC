@@ -184,6 +184,16 @@
                 android:text="@string/status_initial"
                 android:textColor="#FF9AA4B6"
                 android:textSize="12sp" />
+
+            <Button
+                android:id="@+id/audio_recover"
+                android:layout_width="match_parent"
+                android:layout_height="40dp"
+                android:layout_marginTop="10dp"
+                android:background="@drawable/choice_bg"
+                android:text="@string/audio_recover"
+                android:textColor="#FFFFFFFF"
+                android:textSize="13sp" />
         </LinearLayout>
 
         <!-- 码率卡 -->

@@ -53,7 +53,8 @@ final class L2hcSettingsQualityBridge {
     // 华为耳机会在音频流重配时把空间模式重置，只靠点按钮时发一次会被冲掉。
     static final String ACTION_SPATIAL_REASSERT =
             "io.github.wxxsfxyzm.codecinjector.action.L2HC_SPATIAL_REASSERT";
-    // 华为原版空间音效开关：0=关（系统默认 Dolby），1=开（透传给耳机端渲染）。
+    // 空间音效模式：0=关，1=头部跟踪，2=固定（L2HC 下由手机端 Dolby 阶段渲染，
+    // 头姿由耳机 IMU 经 43/89 提供；耳机端 0x18 保持关闭）。
     static final String ACTION_SPATIAL_SET =
             "io.github.wxxsfxyzm.codecinjector.action.L2HC_SPATIAL_SET";
     static final String ACTION_SPATIAL_QUERY =
@@ -68,6 +69,10 @@ final class L2hcSettingsQualityBridge {
             "io.github.wxxsfxyzm.codecinjector.action.L2HC_CODEC_SET";
     static final String ACTION_RATE_SET =
             "io.github.wxxsfxyzm.codecinjector.action.L2HC_RATE_SET";
+    // 恢复音频：本 ROM 原地重协商 codec 可能冻结 A2DP 写路径（耳机无声、手机照播），
+    // 这里触发一次物理断开+回连重建流。App 的「重连音频链路」按钮使用。
+    static final String ACTION_AUDIO_RECOVER =
+            "io.github.wxxsfxyzm.codecinjector.action.L2HC_AUDIO_RECOVER";
     static final String EXTRA_CODEC = "codec";
     static final String EXTRA_RATE_HZ = "rate_hz";
     // 状态回传里带上当前实际协商结果，供 App 高亮与显示。

@@ -14,6 +14,7 @@
     <string name="label_ladder">Earbud declared tiers</string>
     <string name="value_waiting">—</string>
     <string name="status_initial">Waiting for the Bluetooth process…</string>
+    <string name="audio_recover">Reconnect audio link (recover silence)</string>
 
     <string name="bitrate_header">L2HC playback bitrate</string>
     <string name="bitrate_hint">24-bit / 96 kHz · applied to the live encoder</string>
@@ -24,7 +25,7 @@
     <string name="bitrate_note">640 / 960 are overclock tiers: if the earbud only declares 320, the stream may be rejected or go silent.</string>
 
     <string name="link_header">L2HC link format (developer options)</string>
-    <string name="link_hint">Codec, sample rate and bit depth — the same entries as the Bluetooth codec settings in developer options. Earbud-side spatial audio only works on AAC, so turning spatial audio on switches the link to AAC and turning it off restores L2HC.</string>
+    <string name="link_hint">Codec, sample rate and bit depth — the same entries as the Bluetooth codec settings in developer options. The link stays on L2HC: switching L2HC to AAC in place freezes A2DP on this ROM (earbuds go silent). Spatial audio is now rendered on the phone under L2HC, so AAC is not needed.</string>
     <string name="link_codec_label">Codec</string>
     <string name="codec_l2hc">L2HC</string>
     <string name="codec_aac">AAC</string>
@@ -40,16 +41,16 @@
     <string name="link_state">Current link: waiting for the Bluetooth process…</string>
     <string name="bits_fixed_note">L2HC is fixed at 24-bit (the 24-bit entry in developer options); bit depth cannot be changed.</string>
     <string name="rate_sent_note">Sample rate request sent — renegotiates immediately on L2HC, otherwise applies when L2HC resumes.</string>
-    <string name="codec_sent_note">Codec request sent — the link renegotiates in place.</string>
+    <string name="codec_sent_note">L2HC requested; if the link is not L2HC it disconnects and reconnects A2DP to rebuild the stream.</string>
 
-    <string name="spatial_header">Huawei original spatial audio</string>
-    <string name="spatial_hint">Writes 2BB4 / feature 18 over SPP and reads it back (0x0B is call head-gesture control, unrelated to spatial audio). The write happens after AAC is confirmed and the stream has settled; the SPP session stays open while spatial audio is on and is re-checked periodically.</string>
+    <string name="spatial_header">Spatial audio &amp; head tracking (phone-rendered)</string>
+    <string name="spatial_hint">The L2HC link no longer switches to AAC: spatial audio is rendered by the phone-side Dolby stage before encoding. For head tracking the app enables the earbud IMU pose stream (43/88) over SPP and feeds the 43/89 quaternions into the stage through PoseLink; earbud mode 0x18 stays off to avoid double rendering. SPP is released for Off/Fixed modes.</string>
     <string name="spatial_off">Off</string>
     <string name="spatial_head">Head tracking</string>
     <string name="spatial_fixed">Fixed</string>
-    <string name="spatial_unknown">Earbud state not read yet — tap refresh to query.</string>
+    <string name="spatial_unknown">Spatial audio is off</string>
     <string name="spatial_refresh">Read earbud state</string>
-    <string name="spatial_head_motion">Head motion: shown only while Head tracking is on</string>
+    <string name="spatial_head_motion">Earbud head pose: shown only while Head tracking is on</string>
 
-    <string name="footer">Bitrate is applied by the Bluetooth process. Spatial audio is written and read back over SPP. Requires the LSPosed module to be enabled.</string>
+    <string name="footer">Bitrate is applied by the Bluetooth process. Spatial audio is rendered by the phone Dolby stage with head pose from the earbud IMU. Requires the LSPosed module.</string>
 </resources>

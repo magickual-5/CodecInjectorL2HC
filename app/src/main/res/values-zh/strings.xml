@@ -14,6 +14,7 @@
     <string name="label_ladder">耳机声明档位</string>
     <string name="value_waiting">—</string>
     <string name="status_initial">状态：等待蓝牙进程…</string>
+    <string name="audio_recover">重连音频链路（无声时恢复）</string>
 
     <string name="bitrate_header">L2HC 播放码率</string>
     <string name="bitrate_hint">24-bit / 96 kHz · 实时作用于编码器</string>
@@ -24,7 +25,7 @@
     <string name="bitrate_note">640 / 960 属于超频档：若耳机只声明 320，码流可能被拒或变静音。请以「实际码率」为准。</string>
 
     <string name="link_header">L2HC 链路格式（对应开发者选项）</string>
-    <string name="link_hint">编解码器 / 采样率 / 位深，等同开发者选项「蓝牙音频编解码器」里的各项。华为独立空间音效由耳机端渲染，固件只允许在 AAC 下工作：开启空间音效会自动切到 AAC，关闭后恢复 L2HC。</string>
+    <string name="link_hint">编解码器 / 采样率 / 位深，等同开发者选项「蓝牙音频编解码器」里的各项。链路固定 L2HC：本机播放中原地切 AAC 会冻结 A2DP 导致耳机无声；空间音效已改为 L2HC 下由手机端 Dolby 渲染，无需切到 AAC。</string>
     <string name="link_codec_label">编解码器</string>
     <string name="codec_l2hc">L2HC</string>
     <string name="codec_aac">AAC</string>
@@ -40,16 +41,16 @@
     <string name="link_state">当前链路：等待蓝牙进程响应…</string>
     <string name="bits_fixed_note">L2HC 固定 24-bit 位深（即开发者选项里的 24bit 项），不可更改。</string>
     <string name="rate_sent_note">采样率请求已发送：L2HC 连接立即重协商，否则切回 L2HC 时生效。</string>
-    <string name="codec_sent_note">编解码器请求已发送：链路将原地重协商。</string>
+    <string name="codec_sent_note">已请求 L2HC；若当前不是 L2HC，会断开并重连 A2DP 重建链路。</string>
 
-    <string name="spatial_header">华为原版空间音效</string>
-    <string name="spatial_hint">经 SPP 写入 2BB4 / feature 18 并回读确认（0x0B 是来电头动控制，与空间音频无关）。AAC 链路确认且音频流稳定后才写入；开启期间 App 保持 SPP 会话并周期核验，耳机重置模式会自动重写。只有支持「独立空间音频」的机型才可能听到头随动。</string>
+    <string name="spatial_header">空间音效与头部追踪（手机端渲染）</string>
+    <string name="spatial_hint">L2HC 链路不再切换 AAC：空间音效由手机端 Dolby 阶段在编码前渲染。头部跟踪时 App 经 SPP 发 43/88 使能耳机 IMU 头姿流，43/89 四元数经 PoseLink 实时驱动声场；耳机端 0x18 保持关闭以避免二次渲染。关闭/固定模式释放 SPP 会话；固定声场不使用头姿。</string>
     <string name="spatial_off">关闭</string>
     <string name="spatial_head">头部跟踪</string>
     <string name="spatial_fixed">固定</string>
-    <string name="spatial_unknown">尚未读取耳机状态 — 点「读取耳机状态」查询</string>
+    <string name="spatial_unknown">尚未开启空间音效</string>
     <string name="spatial_refresh">读取耳机状态</string>
-    <string name="spatial_head_motion">耳机头动读数：仅「头部跟踪」模式开启时显示</string>
+    <string name="spatial_head_motion">耳机头姿读数：仅「头部跟踪」模式开启时显示</string>
 
-    <string name="footer">码率由蓝牙进程作用于 L2HC 编码器；空间音效经 SPP 写入并回读确认。需启用 LSPosed 模块。</string>
+    <string name="footer">码率由蓝牙进程作用于 L2HC 编码器；空间音效由手机端 Dolby 阶段渲染、耳机 IMU 提供头姿。需启用 LSPosed 模块。</string>
 </resources>

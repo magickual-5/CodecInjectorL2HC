@@ -14,6 +14,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.UUID;
+import io.github.wxxsfxyzm.codecinjector.core.PoseLink;
 
 /**
  * 华为耳机「独立空间音频 / Unlimited spatial audio」的头部追踪控制。
@@ -77,6 +78,9 @@ public final class HuaweiSpatial {
     private static volatile int poseSeq = -1;
     private static volatile long poseAtMs;
     private static volatile int poseSwitchAck = -2;  // -2=未请求, -1=等待, 0=已接受, 1=TWS断链, 2=非当前播放设备
+    // 手机端空间渲染（L2HC 编码前 Dolby）：头部跟踪模式下把 43/89 四元数换算成
+    // yaw/pitch 经 PoseLink 送进蓝牙进程，驱动 Dolby 阶段的头随动。
+    private static volatile boolean poseForward;
 
     private static final UUID SPP_UUID =
             UUID.fromString("00001101-0000-1000-8000-00805F9B34FB");
@@ -330,6 +334,46 @@ public final class HuaweiSpatial {
     // ---------------------------------------------------------------------
 
     /**
+     * 手机端空间渲染（当前 L2HC 链路方案）：
+     *   - 耳机端 0x18 空间模式写 0（关闭耳机固件渲染，避免与手机 Dolby 阶段叠加）；
+     *   - 头部跟踪：同一 SPP 会话发 43/88 使能耳机 IMU 43/89 四元数流，后续样本经
+     *     PoseLink 转发给蓝牙进程的 Dolby 阶段；
+     *   - 固定/关闭：发 43/88 关闭头姿流，并把姿态归零。
+     * 不依赖 codec 切换、不需要 AAC，L2HC 96 kHz / 640 / 960 档位完全不受影响。
+     */
+    public static Result configurePhoneRenderer(BluetoothDevice device, int mode) {
+        if (device == null) return new Result(false, false, MODE_UNKNOWN, "no_device");
+        Session session = null;
+        try {
+            session = obtain(device);
+            session.clearRx();
+            session.write(buildSetFrame(MODE_OFF));
+            byte[] rx = session.waitForState(READ_WINDOW_MS);
+            int reported = parseState(rx);
+            boolean earbudOff = reported == MODE_OFF;
+            final boolean tracking = mode == MODE_HEAD_TRACKING;
+            poseForward = tracking;
+            poseSwitchAck = tracking ? -1 : -2;
+            if (!tracking) {
+                // 固定/关闭：姿态回正，避免沿用上一次头部朝向。
+                PoseLink.send(0f, 0f);
+            }
+            session.write(buildStreamSwitchFrame(tracking));
+            Log.w(TAG, "stage=spatial event=phone_renderer mode=" + mode
+                    + " earbud_mode=" + reported + " earbud_off=" + earbudOff
+                    + " pose_stream=" + tracking + " via=" + session.label);
+            return new Result(true, earbudOff, reported,
+                    earbudOff ? "phone_renderer" : "earbud_mode_not_off");
+        } catch (Exception error) {
+            Log.w(TAG, "stage=spatial event=phone_renderer_error error="
+                    + error.getClass().getSimpleName());
+            if (session != null) drop(device);
+            return new Result(false, false, MODE_UNKNOWN,
+                    error.getClass().getSimpleName());
+        }
+    }
+
+    /**
      * 写入并回读确认。先发 0x18 设置帧；若 1.8 秒内没有匹配的状态回报，再发一次查询帧。
      * 只有读回的 mode 与目标一致才算 confirmed。头部跟踪确认后再在同一会话里发
      * 43/88 打开头姿流（仅用于 App 显示/验证耳机 IMU，不依赖它才能跟头）。
@@ -398,6 +442,7 @@ public final class HuaweiSpatial {
         if (device == null) return false;
         try {
             Session session = obtain(device);
+            poseForward = on;
             poseSwitchAck = on ? -1 : -2;
             session.write(buildStreamSwitchFrame(on));
             Log.w(TAG, "stage=spatial event=pose_stream_request on=" + on
@@ -626,6 +671,12 @@ public final class HuaweiSpatial {
                             poseYawDeg = (float) p.yaw();
                             posePitchDeg = (float) p.pitch();
                             poseAtMs = System.currentTimeMillis();
+                            if (poseForward) {
+                                // PoseLink 约定：yaw 正=左转；pitch 正=抬头。
+                                // 耳机四元数 pitch 正=低头（headup 约定），取负。
+                                PoseLink.send((float) Math.toRadians(poseYawDeg),
+                                        (float) -Math.toRadians(posePitchDeg));
+                            }
                         }
                     } else if (cmd == 0x58) {
                         byte[] one = new byte[total];
