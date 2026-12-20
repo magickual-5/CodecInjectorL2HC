@@ -2,6 +2,7 @@
 package io.github.wxxsfxyzm.codecinjector.spatial;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNull;
 
 import org.junit.Test;
 
@@ -47,25 +48,97 @@ public class HuaweiSpatialTest {
         assertEquals("5A0009002BB401011802010240AF", hex(HuaweiSpatial.buildSetFrame(2)));
     }
 
-    @Test public void headMotionFramesMatchCapture() {
-        // 头动采集（feature 0x0B）是头部追踪必需的第二个命令，
-        // 向量来自 HuaweiPods 抓包，CRC 已逐字节校验。
-        assertEquals("5A0009002BB401010B020101F0B7",
-                hex(HuaweiSpatial.HEAD_MOTION_ON));
-        assertEquals("5A0009002BB401010B020100E096",
-                hex(HuaweiSpatial.HEAD_MOTION_OFF));
+    @Test public void poseStreamSwitchFrameIsWellFormed() {
+        // 43/88：5A len(0006) 00 2B 58 01 01 [on/off] CRC
+        byte[] on = HuaweiSpatial.buildStreamSwitchFrame(true);
+        assertEquals(11, on.length);
+        assertEquals(0x5A, on[0] & 0xFF);
+        assertEquals(6, ((on[1] & 0xFF) << 8) | (on[2] & 0xFF));
+        assertEquals(0x2B, on[4] & 0xFF);
+        assertEquals(0x58, on[5] & 0xFF);
+        assertEquals(0x01, on[6] & 0xFF);
+        assertEquals(0x01, on[7] & 0xFF);
+        assertEquals(0x01, on[8] & 0xFF);
+        int crc = HuaweiSpatial.crc16Xmodem(on, 0, 9);
+        assertEquals((crc >>> 8) & 0xFF, on[9] & 0xFF);
+        assertEquals(crc & 0xFF, on[10] & 0xFF);
+        byte[] off = HuaweiSpatial.buildStreamSwitchFrame(false);
+        assertEquals(0, off[8] & 0xFF);
+        int crcOff = HuaweiSpatial.crc16Xmodem(off, 0, 9);
+        assertEquals((crcOff >>> 8) & 0xFF, off[9] & 0xFF);
+        assertEquals(crcOff & 0xFF, off[10] & 0xFF);
     }
 
-    @Test public void headMotionFrameCrcIsValid() {
-        for (byte[] frame : new byte[][] {
-                HuaweiSpatial.HEAD_MOTION_ON, HuaweiSpatial.HEAD_MOTION_OFF}) {
-            assertEquals(14, frame.length);
-            assertEquals(0x0B, frame[8] & 0xFF);  // feature = 头动控制
-            assertEquals(0x02, frame[9] & 0xFF);  // field = 开关
-            int crc = HuaweiSpatial.crc16Xmodem(frame, 12);
-            assertEquals((crc >>> 8) & 0xFF, frame[12] & 0xFF);
-            assertEquals(crc & 0xFF, frame[13] & 0xFF);
+    private static byte[] poseFrame(int seq, float w, float x, float y, float z) {
+        byte[] f = new byte[32];
+        f[0] = 0x5A;
+        f[1] = 0;
+        f[2] = 27;  // len = 3 + (2+4) + (2+16)
+        f[3] = 0;
+        f[4] = 0x2B;
+        f[5] = 0x59;
+        f[6] = 1;
+        f[7] = 4;
+        f[8] = (byte) seq;
+        f[9] = (byte) (seq >> 8);
+        f[10] = (byte) (seq >> 16);
+        f[11] = (byte) (seq >> 24);
+        f[12] = 2;
+        f[13] = 16;
+        float[] q = {w, x, y, z};
+        int p = 14;
+        for (float v : q) {
+            int bits = Float.floatToIntBits(v);
+            f[p++] = (byte) bits;
+            f[p++] = (byte) (bits >> 8);
+            f[p++] = (byte) (bits >> 16);
+            f[p++] = (byte) (bits >> 24);
         }
+        int crc = HuaweiSpatial.crc16Xmodem(f, 0, 30);
+        f[30] = (byte) (crc >>> 8);
+        f[31] = (byte) crc;
+        return f;
+    }
+
+    @Test public void parsesPoseFrameFromCapture() {
+        // headup 对 FreeClip 2 实测的 43/89 样本：seq=11，四元数 f2ff7f3f 6afcefb9 7b6eedb8 85909dba。
+        byte[] f = poseFrame(11, 0, 0, 0, 0);
+        byte[] quat = fromHex("f2ff7f3f6afcefb97b6eedb885909dba");
+        System.arraycopy(quat, 0, f, 14, 16);
+        int crc = HuaweiSpatial.crc16Xmodem(f, 0, 30);
+        f[30] = (byte) (crc >>> 8);
+        f[31] = (byte) crc;
+        HuaweiSpatial.Pose p = HuaweiSpatial.parsePoseFrame(f, 0);
+        assertEquals(11, p.seq);
+        assertEquals(1.0f, p.w, 1e-3f);
+        assertEquals(0.0, p.yaw(), 0.5);
+        assertEquals(0.0, p.pitch(), 0.5);
+    }
+
+    @Test public void poseFrameRejectsBadCrcAndOtherServices() {
+        byte[] f = poseFrame(7, 1f, 0f, 0f, 0f);
+        assertEquals(7, HuaweiSpatial.parsePoseFrame(f, 0).seq);
+        f[31] ^= 0x01;
+        assertNull(HuaweiSpatial.parsePoseFrame(f, 0));
+        // 同长度的 2B B4 状态帧不能被当成 43/89。
+        byte[] state = fromHex("5A000A002BB401011802010100000000");
+        assertNull(HuaweiSpatial.parsePoseFrame(state, 0));
+    }
+
+    @Test public void quaternionToAnglesFollowHeadupConvention() {
+        double c15 = Math.cos(Math.toRadians(15));
+        double s15 = Math.sin(Math.toRadians(15));
+        // 绕 z 轴 +30°：yaw = +30°（左转为正）
+        assertEquals(30.0, HuaweiSpatial.yawDeg(c15, 0, 0, s15), 1e-6);
+        assertEquals(0.0, HuaweiSpatial.pitchDeg(c15, 0, 0, s15), 1e-6);
+        // 绕 z 轴 -30°
+        assertEquals(-30.0, HuaweiSpatial.yawDeg(c15, 0, 0, -s15), 1e-6);
+        double c10 = Math.cos(Math.toRadians(10));
+        double s10 = Math.sin(Math.toRadians(10));
+        // 绕 y 轴 +20°：pitch = +20°（低头为正）
+        assertEquals(20.0, HuaweiSpatial.pitchDeg(c10, 0, s10, 0), 1e-6);
+        assertEquals(0.0, HuaweiSpatial.yawDeg(c10, 0, s10, 0), 1e-6);
+        assertEquals(0.0, HuaweiSpatial.yawDeg(1, 0, 0, 0), 1e-9);
     }
 
     @Test public void setFrameShape() {

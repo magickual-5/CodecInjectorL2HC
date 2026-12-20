@@ -55,20 +55,28 @@ public final class HuaweiSpatial {
     private static final byte COMMAND = (byte) 0xB4;
     private static final byte FEATURE = 0x18;
     private static final byte FIELD_MODE = 0x02;
-    // 华为头部追踪是两层：0x18 设空间模式，0x0B 开关耳机端六轴 IMU 的头动采集。
-    // 只设 0x18=头部跟踪而不开 0x0B，回读模式正确但 IMU 不工作 → 没有头随动听感。
-    // HuaweiPods 把两者做成两个独立开关，这里按空间模式联动。
-    private static final byte FEATURE_HEAD_MOTION = 0x0B;
+    // 注意：2BB4 的 feature 0x0B 是「头动控制」（来电时点头接听/摇头拒接），
+    // 与空间音频的头部追踪无关；第三方逆向（headup / HuaweiPods）已证实不要把它
+    // 当成空间音频开关，早期版本误发它只是顺带打开了来电头控，对头随动没有帮助。
+    // 空间音频只有 0x18（0=关 / 1=头部跟踪 / 2=固定），耳机端 IMU 渲染在非华为手机
+    // 上由固件自己运行。
+
+    // 43/88 开关头姿数据流，43/89 推送四元数（headup 对 FreeClip 2 的实测结论）。
+    // 同一 SPP 连接（RFCOMM ch1）上的 MBB 帧，仅用于在 App 里实时显示/验证耳机 IMU：
+    // yaw/pitch 会随转头变化就说明耳机端在跟踪；听感有没有跟随则是耳机端渲染的事。
+    private static final byte CMD_STREAM_SWITCH = 0x58;
+    private static final byte CMD_STREAM_DATA = 0x59;
 
     /** 状态回报里 {2B B4 01 01 18 02 01} 之后紧跟模式字节。 */
     private static final byte[] STATE_PREFIX = {
             SERVICE, COMMAND, 0x01, 0x01, FEATURE, FIELD_MODE, 0x01};
 
-    /** 头动采集开关的权威帧（与 HuaweiPods 抓包一致，CRC 已校验）。 */
-    static final byte[] HEAD_MOTION_ON =
-            fromHex("5A0009002BB401010B020101F0B7");
-    static final byte[] HEAD_MOTION_OFF =
-            fromHex("5A0009002BB401010B020100E096");
+    // 最近一次 43/89 头姿样本（由 SPP 读线程更新，UI 线程直接读 volatile）。
+    private static volatile float poseYawDeg;
+    private static volatile float posePitchDeg;
+    private static volatile int poseSeq = -1;
+    private static volatile long poseAtMs;
+    private static volatile int poseSwitchAck = -2;  // -2=未请求, -1=等待, 0=已接受, 1=TWS断链, 2=非当前播放设备
 
     private static final UUID SPP_UUID =
             UUID.fromString("00001101-0000-1000-8000-00805F9B34FB");
@@ -141,6 +149,143 @@ public final class HuaweiSpatial {
     }
 
     /**
+     * 构造 MBB 帧：{@code 5A len(u16be) 00 service cmd <tlvs> crc16}，
+     * len 从索引 3 的 00 数到 TLV 末尾（不含 CRC），总长 = 5 + len。
+     */
+    static byte[] buildMbbFrame(byte service, byte command, byte[] tlvs) {
+        int len = 3 + tlvs.length;  // 00 + service + command + tlvs
+        byte[] frame = new byte[5 + len];
+        frame[0] = MAGIC;
+        frame[1] = (byte) ((len >>> 8) & 0xFF);
+        frame[2] = (byte) (len & 0xFF);
+        frame[3] = 0;
+        frame[4] = service;
+        frame[5] = command;
+        System.arraycopy(tlvs, 0, frame, 6, tlvs.length);
+        int crc = crc16Xmodem(frame, frame.length - 2);
+        frame[frame.length - 2] = (byte) (crc >>> 8);
+        frame[frame.length - 1] = (byte) crc;
+        return frame;
+    }
+
+    /** 43/88：开/关耳机头姿数据流（服务 43=0x2B，命令 88=0x58，TLV1=01 使能/00 关闭）。 */
+    static byte[] buildStreamSwitchFrame(boolean on) {
+        return buildMbbFrame(SERVICE, CMD_STREAM_SWITCH,
+                new byte[] {0x01, 0x01, (byte) (on ? 1 : 0)});
+    }
+
+    /**
+     * 43/89 四元数 → 头部角度（度）。与 headup 的 quat.rs 一致：
+     * x-y-z 欧拉角，yaw&gt;0 左转、pitch&gt;0 低头（AOSP 的 pitch 是抬头为正，喂给
+     * NativeBridge 时取负）。
+     */
+    static double yawDeg(double w, double x, double y, double z) {
+        return Math.toDegrees(Math.atan2(2.0 * (w * z + x * y),
+                1.0 - 2.0 * (y * y + z * z)));
+    }
+
+    static double pitchDeg(double w, double x, double y, double z) {
+        double s = 2.0 * (w * y - z * x);
+        if (s > 1.0) s = 1.0;
+        if (s < -1.0) s = -1.0;
+        return Math.toDegrees(Math.asin(s));
+    }
+
+    /** 一次 43/89 头姿样本。 */
+    static final class Pose {
+        final int seq;
+        final float w;
+        final float x;
+        final float y;
+        final float z;
+
+        Pose(int seq, float w, float x, float y, float z) {
+            this.seq = seq;
+            this.w = w;
+            this.x = x;
+            this.y = y;
+            this.z = z;
+        }
+
+        double yaw() {
+            return yawDeg(w, x, y, z);
+        }
+
+        double pitch() {
+            return pitchDeg(w, x, y, z);
+        }
+    }
+
+    /**
+     * 解析一帧 43/89（把 fromHex 的完整帧传入）。不是 43/89 或 CRC 不对返回 null。
+     * 帧布局：TLV1 = 01 04 seq(u32le)，TLV2 = 02 10 quat(4×f32le w,x,y,z)。
+     */
+    static Pose parsePoseFrame(byte[] frame, int off) {
+        if (frame == null || off < 0 || off + 8 > frame.length) return null;
+        if ((frame[off] & 0xFF) != 0x5A) return null;
+        int len = ((frame[off + 1] & 0xFF) << 8) | (frame[off + 2] & 0xFF);
+        int total = 5 + len;
+        if (len < 8 || off + total > frame.length) return null;
+        if ((frame[off + 4] & 0xFF) != 0x2B || (frame[off + 5] & 0xFF) != 0x59) {
+            return null;
+        }
+        int expect = ((frame[off + total - 2] & 0xFF) << 8)
+                | (frame[off + total - 1] & 0xFF);
+        if (crc16Xmodem(frame, off, total - 2) != expect) return null;
+        int p = off + 6;
+        int end = off + total - 2;
+        int seq = -1;
+        float[] q = null;
+        while (p + 2 <= end) {
+            int tag = frame[p] & 0xFF;
+            int tlen = frame[p + 1] & 0xFF;
+            int v = p + 2;
+            if (v + tlen > end) break;
+            if (tag == 1 && tlen == 4) {
+                seq = (frame[v] & 0xFF) | ((frame[v + 1] & 0xFF) << 8)
+                        | ((frame[v + 2] & 0xFF) << 16) | ((frame[v + 3] & 0xFF) << 24);
+            } else if (tag == 2 && tlen == 16) {
+                q = new float[4];
+                for (int i = 0; i < 4; ++i) q[i] = leFloat(frame, v + i * 4);
+            }
+            p = v + tlen;
+        }
+        if (seq < 0 || q == null) return null;
+        float norm = (float) Math.sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+        if (!Float.isFinite(norm) || norm == 0f) return null;
+        return new Pose(seq, q[0], q[1], q[2], q[3]);
+    }
+
+    private static float leFloat(byte[] b, int off) {
+        int bits = (b[off] & 0xFF) | ((b[off + 1] & 0xFF) << 8)
+                | ((b[off + 2] & 0xFF) << 16) | ((b[off + 3] & 0xFF) << 24);
+        return Float.intBitsToFloat(bits);
+    }
+
+    /** 在 MBB 字节流里找 1 帧 43/58 回复，返回 TLV2 的值（0 已接受/1/2）；没找到 -1。 */
+    private static int parseStreamSwitchAck(byte[] stream) {
+        if (stream == null) return -1;
+        for (int i = 0; i + 9 <= stream.length; ++i) {
+            if ((stream[i] & 0xFF) != 0x5A) continue;
+            int len = ((stream[i + 1] & 0xFF) << 8) | (stream[i + 2] & 0xFF);
+            int total = 5 + len;
+            if (len < 4 || i + total > stream.length) continue;
+            if ((stream[i + 4] & 0xFF) != 0x2B || (stream[i + 5] & 0xFF) != 0x58) continue;
+            int p = i + 6;
+            int end = i + total - 2;
+            while (p + 2 <= end) {
+                int tag = stream[p] & 0xFF;
+                int tlen = stream[p + 1] & 0xFF;
+                int v = p + 2;
+                if (v + tlen > end) break;
+                if (tag == 2 && tlen >= 1) return stream[v] & 0xFF;
+                p = v + tlen;
+            }
+        }
+        return -1;
+    }
+
+    /**
      * 从（可能拼接了多帧的）接收流里解析最后一次空间音频状态回报。
      * 返回 MODE_OFF / MODE_HEAD_TRACKING / MODE_FIXED，未读到返回 MODE_UNKNOWN。
      */
@@ -165,8 +310,12 @@ public final class HuaweiSpatial {
 
     /** CRC-16/XMODEM：poly 0x1021，初值 0，无反射，无最终异或。 */
     static int crc16Xmodem(byte[] data, int len) {
+        return crc16Xmodem(data, 0, len);
+    }
+
+    static int crc16Xmodem(byte[] data, int off, int len) {
         int crc = 0;
-        for (int i = 0; i < len; ++i) {
+        for (int i = off; i < off + len; ++i) {
             crc ^= (data[i] & 0xFF) << 8;
             for (int bit = 0; bit < 8; ++bit) {
                 if ((crc & 0x8000) != 0) crc = (crc << 1) ^ 0x1021;
@@ -181,8 +330,9 @@ public final class HuaweiSpatial {
     // ---------------------------------------------------------------------
 
     /**
-     * 写入并回读确认。先发设置帧；若 1.8 秒内没有匹配的状态回报，再发一次查询帧。
-     * 只有读回的 mode 与目标一致才算 confirmed。
+     * 写入并回读确认。先发 0x18 设置帧；若 1.8 秒内没有匹配的状态回报，再发一次查询帧。
+     * 只有读回的 mode 与目标一致才算 confirmed。头部跟踪确认后再在同一会话里发
+     * 43/88 打开头姿流（仅用于 App 显示/验证耳机 IMU，不依赖它才能跟头）。
      */
     public static Result apply(BluetoothDevice device, int mode) {
         if (device == null) return new Result(false, false, MODE_UNKNOWN, "no_device");
@@ -194,16 +344,10 @@ public final class HuaweiSpatial {
             session.write(frame);
             Log.w(TAG, "stage=spatial event=write mode=" + mode
                     + " frame=" + hex(frame) + " via=" + session.label);
-            // 头部追踪需要第二个命令打开耳机端六轴 IMU 的头动采集（feature 0x0B）。
-            // 只设 0x18=头部跟踪而不发这个，模式回读正确但没有头随动听感。
-            // 在同一 SPP 会话紧接着写；固定/关闭时关掉头动采集以免空转耗电。
-            byte[] motion = (mode == MODE_HEAD_TRACKING) ? HEAD_MOTION_ON : HEAD_MOTION_OFF;
-            session.write(motion);
-            Log.w(TAG, "stage=spatial event=head_motion mode=" + mode
-                    + " frame=" + hex(motion) + " via=" + session.label);
             byte[] rx = session.waitForState(READ_WINDOW_MS);
             int reported = parseState(rx);
             if (reported == mode) {
+                afterSpatialConfirmed(session, mode);
                 return new Result(true, true, reported, "confirmed via=" + session.label);
             }
             // 没等到写操作的回报：补一次查询，确认耳机当前真实状态。
@@ -212,6 +356,7 @@ public final class HuaweiSpatial {
             rx = session.waitForState(READ_WINDOW_MS);
             reported = parseState(rx);
             if (reported == mode) {
+                afterSpatialConfirmed(session, mode);
                 return new Result(true, true, reported, "confirmed_after_query");
             }
             if (reported != MODE_UNKNOWN) {
@@ -225,6 +370,67 @@ public final class HuaweiSpatial {
             return new Result(false, false, MODE_UNKNOWN,
                     error.getClass().getSimpleName());
         }
+    }
+
+    /** 模式确认后：头部跟踪才开头姿流；固定/关闭时关掉，避免白耗电。失败不影响结果。 */
+    private static void afterSpatialConfirmed(Session session, int mode) {
+        final boolean on = mode == MODE_HEAD_TRACKING;
+        try {
+            if (on) {
+                poseSeq = -1;
+                poseAtMs = 0;
+            }
+            byte[] sw = buildStreamSwitchFrame(on);
+            poseSwitchAck = on ? -1 : -2;  // 先置「等待回复」再写，避免覆盖立刻到来的 ACK
+            session.write(sw);
+            Log.w(TAG, "stage=spatial event=pose_stream on=" + on
+                    + " frame=" + hex(sw) + " via=" + session.label);
+        } catch (IOException error) {
+            Log.w(TAG, "stage=spatial event=pose_stream_error error="
+                    + error.getClass().getSimpleName());
+        }
+    }
+
+    /**
+     * 单独开关头姿数据流（看门狗在流中断/重连后重发）。返回是否已写出。
+     */
+    public static boolean requestPoseStream(BluetoothDevice device, boolean on) {
+        if (device == null) return false;
+        try {
+            Session session = obtain(device);
+            poseSwitchAck = on ? -1 : -2;
+            session.write(buildStreamSwitchFrame(on));
+            Log.w(TAG, "stage=spatial event=pose_stream_request on=" + on
+                    + " via=" + session.label);
+            return true;
+        } catch (Exception error) {
+            Log.w(TAG, "stage=spatial event=pose_stream_request_error error="
+                    + error.getClass().getSimpleName());
+            return false;
+        }
+    }
+
+    /** 最近一次头姿的 yaw（度，正=左转）。 */ public static float poseYawDeg() {
+        return poseYawDeg;
+    }
+
+    /** 最近一次头姿的 pitch（度，正=低头，headup 约定）。 */ public static float posePitchDeg() {
+        return posePitchDeg;
+    }
+
+    /** 最近一次头姿距现在多少毫秒；从未收到返回 Long.MAX_VALUE。 */
+    public static long poseAgeMs() {
+        long at = poseAtMs;
+        return at == 0 ? Long.MAX_VALUE : System.currentTimeMillis() - at;
+    }
+
+    /** 43/88 的回复：-2 未请求、-1 等待、0 已接受、1 耳机间断链、2 非当前播放设备。 */
+    public static int poseSwitchAck() {
+        return poseSwitchAck;
+    }
+
+    public static int poseSeq() {
+        return poseSeq;
     }
 
     /** 只查询耳机当前空间音频模式，不写入。 */
@@ -356,6 +562,8 @@ public final class HuaweiSpatial {
         final BluetoothSocket socket;
         final OutputStream out;
         final ByteArrayOutputStream rx = new ByteArrayOutputStream();
+        // 头姿解析专用的 MBB 帧重组缓冲（43/89 是未请求的异步推送流）。
+        final ByteArrayOutputStream mbbBuf = new ByteArrayOutputStream();
         final Object lock = new Object();
         final String label;
         volatile boolean closed;
@@ -373,6 +581,14 @@ public final class HuaweiSpatial {
                         if (n < 0) break;
                         synchronized (lock) {
                             rx.write(buffer, 0, n);
+                            // 空间音效常驻会话不再由 onStop 断开；rx 只给 apply/query
+                            // 的短窗口用，长期挂着头姿流时要限长，保留尾部即可。
+                            if (rx.size() > 65536) {
+                                byte[] all = rx.toByteArray();
+                                rx.reset();
+                                rx.write(all, all.length - 2048, 2048);
+                            }
+                            scanMbbLocked(buffer, n);
                             lock.notifyAll();
                         }
                     } catch (IOException error) {
@@ -382,6 +598,51 @@ public final class HuaweiSpatial {
             }, "spatial-spp-reader");
             reader.setDaemon(true);
             reader.start();
+        }
+
+        /** 重组 MBB 帧：解析 43/89 头姿更新静态状态，记录 43/88 回复。须持锁调用。 */
+        private void scanMbbLocked(byte[] chunk, int n) {
+            mbbBuf.write(chunk, 0, n);
+            byte[] b = mbbBuf.toByteArray();
+            int pos = 0;
+            while (pos + 5 <= b.length) {
+                if ((b[pos] & 0xFF) != 0x5A) {
+                    ++pos;
+                    continue;
+                }
+                int len = ((b[pos + 1] & 0xFF) << 8) | (b[pos + 2] & 0xFF);
+                int total = 5 + len;
+                if (len < 4 || len > 512) {
+                    ++pos;
+                    continue;
+                }
+                if (pos + total > b.length) break;
+                if ((b[pos + 4] & 0xFF) == 0x2B) {
+                    int cmd = b[pos + 5] & 0xFF;
+                    if (cmd == 0x59) {
+                        Pose p = parsePoseFrame(b, pos);
+                        if (p != null) {
+                            poseSeq = p.seq;
+                            poseYawDeg = (float) p.yaw();
+                            posePitchDeg = (float) p.pitch();
+                            poseAtMs = System.currentTimeMillis();
+                        }
+                    } else if (cmd == 0x58) {
+                        byte[] one = new byte[total];
+                        System.arraycopy(b, pos, one, 0, total);
+                        int ack = parseStreamSwitchAck(one);
+                        if (ack >= 0) poseSwitchAck = ack;
+                    }
+                }
+                pos += total;
+            }
+            mbbBuf.reset();
+            int left = b.length - pos;
+            if (left > 2048) {
+                pos = b.length - 512;
+                left = 512;
+            }
+            if (left > 0) mbbBuf.write(b, pos, left);
         }
 
         boolean alive() {

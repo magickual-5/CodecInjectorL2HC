@@ -111,3 +111,13 @@ App 写入的 `2BB4 / feature 18` + `0B` 命令在 L2HC 下同样被耳机回读
    → `CodecInjectorSpatial stage=spatial event=write mode=1` → 界面「耳机已确认：头部跟踪」；
    转动头部有声场随动。点 `关闭`：`l2hc_codec switch target=L2HC hz=...`，链路恢复 L2HC。
 4. 空间音效开启时点 `L2HC`：应自动关闭空间音效并切回 L2HC。
+
+
+---
+
+## 2026-12-20 追记：自动切 AAC 后头部追踪仍无效的修复
+
+真机反馈「头部追踪在 AAC 下依旧没有效果」后复核：`2BB4 feature 0x0B` 实为来电头动控制
+（点头接听/摇头拒接），与空间音频无关，已移除发送；并且「切完 AAC 立刻写 SPP」「onStop 断开
+SPP 会话」「缺回读校对」三个问题会让耳机侧模式被冲掉或中断。修复细节、43/88+43/89 头姿实时
+读数与验收步骤见 `docs/spatial-head-tracking-aac-fix.md`。

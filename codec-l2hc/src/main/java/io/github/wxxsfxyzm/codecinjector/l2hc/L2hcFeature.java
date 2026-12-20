@@ -55,6 +55,9 @@ public final class L2hcFeature implements CodecFeature {
     private static volatile int currentBits;
     // 最近一次 onBluetooth 的 host，供 App 的编解码器/采样率请求直接重协商。
     private static volatile BluetoothHost hostRef;
+    // 每次显式编解码器请求递增：延迟校验只看最后一次请求，避免旧请求把用户
+    // 刚切回去的编解码器又改回来。
+    private static volatile int codecRequestSeq;
     // 蓝牙进程内共享的 Prefs：码率与采样率偏好都从它恢复，也由它写回。
     private static volatile SharedPreferences prefs;
     // 原作者的 SSC/AELD feature 通过 Prefs 把各自的 per-codec 控制持久化在
@@ -580,6 +583,15 @@ public final class L2hcFeature implements CodecFeature {
      * 框架 API（setCodecConfigPreference），由栈走标准重协商，不碰 AVDTP 链路。
      * 空间音效（耳机端独立渲染）要求 AAC，App 会在开启空间音效时请求 "aac"。
      */
+    /** AAC 候选里挑一个它声明支持的采样率（优先 48 kHz）。 */
+    private static int aacSampleRate(BluetoothCodecConfig candidate) {
+        int rates = candidate.getSampleRate();
+        if ((rates & BluetoothCodecConfig.SAMPLE_RATE_48000) != 0) {
+            return BluetoothCodecConfig.SAMPLE_RATE_48000;
+        }
+        return rates != 0 ? rates : BluetoothCodecConfig.SAMPLE_RATE_48000;
+    }
+
     private static void applyCodecRequest(Context context, String codec) {
         BluetoothHost host = hostRef;
         if (host == null) return;
@@ -590,6 +602,7 @@ public final class L2hcFeature implements CodecFeature {
             broadcastState(context);
             return;
         }
+        final int seq = ++codecRequestSeq;
         try {
             BluetoothDevice device = host.activeDevice();
             if (device == null) {
@@ -615,8 +628,28 @@ public final class L2hcFeature implements CodecFeature {
                     return;
                 }
                 host.setCodecConfigPreference(device, BluetoothHost.codecConfig(
-                        candidate, BluetoothCodecConfig.SAMPLE_RATE_48000));
+                        candidate, aacSampleRate(candidate)));
                 log("stage=l2hc_codec switch target=AAC addr=" + device.getAddress());
+                // 原地 reconfig 偶发被栈吞掉（界面还以为在 L2HC，空间音效自然不生效）。
+                // 2.5 秒后复核一次，仍是旧编解码器就再发一次偏好；用户已改选则放弃。
+                final BluetoothDevice target = device;
+                host.handler.postDelayed(() -> {
+                    if (codecRequestSeq != seq) return;
+                    try {
+                        BluetoothCodecStatus st = host.codecStatus(target);
+                        BluetoothCodecConfig cur = st == null ? null : st.getCodecConfig();
+                        if (cur != null && cur.getCodecType()
+                                == BluetoothCodecConfig.SOURCE_CODEC_TYPE_AAC) return;
+                        BluetoothCodecConfig again =
+                                findSelectable(st, BluetoothCodecConfig.SOURCE_CODEC_TYPE_AAC);
+                        if (again == null) return;
+                        host.setCodecConfigPreference(target, BluetoothHost.codecConfig(
+                                again, aacSampleRate(again)));
+                        log("stage=l2hc_codec retry target=AAC addr=" + target.getAddress());
+                    } catch (Throwable error) {
+                        log("stage=l2hc_codec retry_error=" + error);
+                    }
+                }, 2500L);
             } else {
                 if (current != null && CODEC.matches(current)) {
                     log("stage=l2hc_codec already=L2HC");

@@ -547,6 +547,15 @@
                 android:textColor="#FF64B5FF"
                 android:textSize="12sp" />
 
+            <TextView
+                android:id="@+id/head_motion"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:text="@string/spatial_head_motion"
+                android:textColor="#FFB8C2D2"
+                android:textSize="12sp" />
+
             <Button
                 android:id="@+id/spatial_refresh"
                 android:layout_width="match_parent"
