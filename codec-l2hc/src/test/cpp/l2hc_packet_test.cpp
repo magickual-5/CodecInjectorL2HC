@@ -174,7 +174,8 @@ int main() {
         memset(huge, 0x5a, sizeof(huge));
         assert(!p.emit(huge, sizeof(huge), 5760, 960));
         assert(sink.enqueue_calls == 0);
-        assert(p.enqueue_fail() == 1);
+        // 超限帧在参数校验阶段直接拒绝，不是一次 enqueue 失败。
+        assert(p.enqueue_fail() == 0);
     }
 
     // 7) 水位护栏主动丢弃（skip）：不分配、不入队，但推进 RTP 时间戳并计数；
