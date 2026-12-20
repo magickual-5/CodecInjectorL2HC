@@ -161,6 +161,33 @@ public final class BluetoothHost {
         method.invoke(service, device);
     }
 
+    /**
+     * A2DP 是否真的在播放（A2dpService.isA2dpPlaying）。只用它判断「切 codec 后流有没有
+     * 跟着恢复」：切之前为 true、切之后变成 false，说明 reconfig 后写路径没有恢复。
+     * ROM 没有该方法或反射失败时返回 null（未知），调用方不做「冻结」判定。
+     */
+    public Boolean a2dpPlaying(BluetoothDevice device) {
+        if (device == null) return null;
+        try {
+            Object service = a2dpService();
+            Method method = null;
+            for (Class<?> c = service.getClass(); c != null; c = c.getSuperclass()) {
+                try {
+                    method = c.getDeclaredMethod("isA2dpPlaying", BluetoothDevice.class);
+                    break;
+                } catch (NoSuchMethodException ignored) {
+                    // 继续沿父类查找。
+                }
+            }
+            if (method == null) return null;
+            method.setAccessible(true);
+            Object result = method.invoke(service, device);
+            return result instanceof Boolean ? (Boolean) result : null;
+        } catch (Throwable error) {
+            return null;
+        }
+    }
+
     /** 一次性诊断：列出 A2dpService 类及父类上所有含 connect 的方法，便于确认 API。 */
     public String describeA2dpMethods() {
         try {

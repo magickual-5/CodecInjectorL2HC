@@ -19,8 +19,9 @@ import java.lang.reflect.Proxy;
  * 开发者选项里的两个 L2HC 项：
  *   1. 「播放质量」——码率档位，直接显示 kbps 数值（320/640/960 一目了然），
  *      选择经广播传到蓝牙进程，只改编码器码率，绝不重协商 codec。
- *   2. 「华为原版空间音效」——开关，透传给耳机端渲染；只改模块 Dolby 处理，
- *      不碰码流、不重协商 codec。
+ *   2. 「华为原版空间音效」——开关（关 / 头部跟踪）。蓝牙进程按当前链路 codec
+ *      决定渲染端：AAC 下交给华为耳机端原版（App 经 SPP 写 0x18），L2HC 下回落到
+ *      手机端 Dolby 阶段；本项自身不重协商 codec。
  */
 final class L2hcSettingsQualityBridge {
     static final String ACTION_SET = "io.github.wxxsfxyzm.codecinjector.action.L2HC_QUALITY_SET";
@@ -354,7 +355,7 @@ final class L2hcSettingsQualityBridge {
         try {
             Class<?> c = target.getClass();
             CharSequence[] entries = new CharSequence[] {
-                    "关闭（使用系统默认音效）", "开启（耳机端原版空间音效）"};
+                    "关闭（不使用空间音效）", "开启（头部跟踪；独立 App 负责切 AAC 并写耳机）"};
             CharSequence[] values = new CharSequence[] {"0", "1"};
             c.getMethod("setEntries", CharSequence[].class).invoke(target, (Object) entries);
             c.getMethod("setEntryValues", CharSequence[].class).invoke(target, (Object) values);

@@ -181,8 +181,42 @@ public class HuaweiSpatialTest {
         assertEquals(HuaweiSpatial.MODE_UNKNOWN, HuaweiSpatial.parseState(null));
     }
 
+    @Test public void sceneFramesMatchHuaweiPodsVectors() {
+        // 2BB4 18 03 01 [scene] crc
+        assertEquals("5A0009002BB401011803010057DD",
+                hex(HuaweiSpatial.buildSceneFrame(HuaweiSpatial.SCENE_DEFAULT)));
+        assertEquals("5A0009002BB401011803010147FC",
+                hex(HuaweiSpatial.buildSceneFrame(HuaweiSpatial.SCENE_THEATER)));
+        assertEquals("5A0009002BB4010118030102779F",
+                hex(HuaweiSpatial.buildSceneFrame(HuaweiSpatial.SCENE_CINEMA)));
+        assertEquals("5A0009002BB401011803010367BE",
+                hex(HuaweiSpatial.buildSceneFrame(HuaweiSpatial.SCENE_CONCERT)));
+    }
+
+    @Test public void parsesSceneReadback() {
+        for (int scene = 0; scene <= 3; ++scene) {
+            byte[] frame = new byte[] {
+                    0x5A, 0x00, 0x0A, 0x00, 0x2B, (byte) 0xB4,
+                    0x01, 0x01, 0x18, 0x03, 0x01, (byte) scene,
+                    0x00, 0x00, 0x00, 0x00};
+            assertEquals("scene=" + scene, scene, HuaweiSpatial.parseScene(frame));
+        }
+        // 模式状态帧不能被误解析成场景，反之亦然。
+        byte[] modeOnly = new byte[] {
+                0x5A, 0x00, 0x0A, 0x00, 0x2B, (byte) 0xB4,
+                0x01, 0x01, 0x18, 0x02, 0x01, 0x01, 0, 0, 0, 0};
+        assertEquals(-1, HuaweiSpatial.parseScene(modeOnly));
+        assertEquals(HuaweiSpatial.MODE_HEAD_TRACKING, HuaweiSpatial.parseState(modeOnly));
+        assertEquals(-1, HuaweiSpatial.parseScene(null));
+    }
+
     @Test(expected = IllegalArgumentException.class)
     public void rejectsOutOfRange() {
         HuaweiSpatial.buildSetFrame(3);
     }
+
+    @Test(expected = IllegalArgumentException.class)
+    public void rejectsOutOfRangeScene() {
+        HuaweiSpatial.buildSceneFrame(4);
+   }
 }

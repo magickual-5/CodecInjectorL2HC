@@ -549,6 +549,84 @@
             </LinearLayout>
 
             <TextView
+                android:id="@+id/spatial_engine"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:text="@string/spatial_engine_unknown"
+                android:textColor="#FFB8C2D2"
+                android:textSize="12sp" />
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:text="@string/spatial_scene_label"
+                android:textColor="#FF8B96A8"
+                android:textSize="12sp" />
+
+            <GridLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:alignmentMode="alignMargins"
+                android:columnCount="2"
+                android:rowCount="2">
+
+                <Button
+                    android:id="@+id/scene_default"
+                    android:layout_width="0dp"
+                    android:layout_height="38dp"
+                    android:layout_columnWeight="1"
+                    android:layout_rowWeight="1"
+                    android:layout_marginEnd="5dp"
+                    android:layout_marginBottom="4dp"
+                    android:background="@drawable/choice_bg"
+                    android:text="@string/scene_default"
+                    android:textColor="#FFFFFFFF"
+                    android:textSize="12sp" />
+
+                <Button
+                    android:id="@+id/scene_theater"
+                    android:layout_width="0dp"
+                    android:layout_height="38dp"
+                    android:layout_columnWeight="1"
+                    android:layout_rowWeight="1"
+                    android:layout_marginStart="5dp"
+                    android:layout_marginBottom="4dp"
+                    android:background="@drawable/choice_bg"
+                    android:text="@string/scene_theater"
+                    android:textColor="#FFFFFFFF"
+                    android:textSize="12sp" />
+
+                <Button
+                    android:id="@+id/scene_cinema"
+                    android:layout_width="0dp"
+                    android:layout_height="38dp"
+                    android:layout_columnWeight="1"
+                    android:layout_rowWeight="1"
+                    android:layout_marginEnd="5dp"
+                    android:layout_marginTop="4dp"
+                    android:background="@drawable/choice_bg"
+                    android:text="@string/scene_cinema"
+                    android:textColor="#FFFFFFFF"
+                    android:textSize="12sp" />
+
+                <Button
+                    android:id="@+id/scene_concert"
+                    android:layout_width="0dp"
+                    android:layout_height="38dp"
+                    android:layout_columnWeight="1"
+                    android:layout_rowWeight="1"
+                    android:layout_marginStart="5dp"
+                    android:layout_marginTop="4dp"
+                    android:background="@drawable/choice_bg"
+                    android:text="@string/scene_concert"
+                    android:textColor="#FFFFFFFF"
+                    android:textSize="12sp" />
+            </GridLayout>
+
+            <TextView
                 android:id="@+id/spatial_result"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"

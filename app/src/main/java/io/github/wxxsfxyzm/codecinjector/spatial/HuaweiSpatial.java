@@ -56,6 +56,13 @@ public final class HuaweiSpatial {
     private static final byte COMMAND = (byte) 0xB4;
     private static final byte FEATURE = 0x18;
     private static final byte FIELD_MODE = 0x02;
+    // 场景音效：同一 feature 0x18 的 field 0x03（0=默认空间 / 1=有声剧场 / 2=电影院 / 3=音乐厅）。
+    // 只对耳机端原生渲染（AAC 链路）有意义；手机端 Dolby 渲染不使用耳机场景。
+    private static final byte FIELD_SCENE = 0x03;
+    public static final int SCENE_DEFAULT = 0;
+    public static final int SCENE_THEATER = 1;
+    public static final int SCENE_CINEMA = 2;
+    public static final int SCENE_CONCERT = 3;
     // 注意：2BB4 的 feature 0x0B 是「头动控制」（来电时点头接听/摇头拒接），
     // 与空间音频的头部追踪无关；第三方逆向（headup / HuaweiPods）已证实不要把它
     // 当成空间音频开关，早期版本误发它只是顺带打开了来电头控，对头随动没有帮助。
@@ -71,6 +78,9 @@ public final class HuaweiSpatial {
     /** 状态回报里 {2B B4 01 01 18 02 01} 之后紧跟模式字节。 */
     private static final byte[] STATE_PREFIX = {
             SERVICE, COMMAND, 0x01, 0x01, FEATURE, FIELD_MODE, 0x01};
+    /** 场景音效状态回报前缀 {2B B4 01 01 18 03 01}，随后紧跟场景字节。 */
+    private static final byte[] SCENE_STATE_PREFIX = {
+            SERVICE, COMMAND, 0x01, 0x01, FEATURE, FIELD_SCENE, 0x01};
 
     // 最近一次 43/89 头姿样本（由 SPP 读线程更新，UI 线程直接读 volatile）。
     private static volatile float poseYawDeg;
@@ -141,6 +151,30 @@ public final class HuaweiSpatial {
         frame[9] = FIELD_MODE;
         frame[10] = 0x01;
         frame[11] = (byte) value;
+        int crc = crc16Xmodem(frame, frame.length - 2);
+        frame[12] = (byte) (crc >>> 8);
+        frame[13] = (byte) crc;
+        return frame;
+    }
+
+    /** 构造场景音效设置帧，14 字节（与 HuaweiPods 抓包常量逐字节一致）。 */
+    static byte[] buildSceneFrame(int scene) {
+        if (scene < SCENE_DEFAULT || scene > SCENE_CONCERT) {
+            throw new IllegalArgumentException("spatial scene out of range: " + scene);
+        }
+        byte[] frame = new byte[14];
+        frame[0] = MAGIC;
+        frame[1] = 0;
+        frame[2] = (byte) (frame.length - 5);  // len 大端 0x0009
+        frame[3] = 0;
+        frame[4] = SERVICE;
+        frame[5] = COMMAND;
+        frame[6] = 0x01;
+        frame[7] = 0x01;
+        frame[8] = FEATURE;
+        frame[9] = FIELD_SCENE;
+        frame[10] = 0x01;
+        frame[11] = (byte) scene;
         int crc = crc16Xmodem(frame, frame.length - 2);
         frame[12] = (byte) (crc >>> 8);
         frame[13] = (byte) crc;
@@ -312,6 +346,38 @@ public final class HuaweiSpatial {
         return found;
     }
 
+    /**
+     * 从接收流里解析最后一次场景音效状态回报（2B B4 01 01 18 03 01 [scene]）。
+     * 返回 0..3，未读到返回 -1。
+     */
+    static int parseScene(byte[] stream) {
+        if (stream == null) return -1;
+        int found = -1;
+        for (int i = 2; i + SCENE_STATE_PREFIX.length < stream.length; ++i) {
+            boolean match = true;
+            for (int j = 0; j < SCENE_STATE_PREFIX.length; ++j) {
+                if (stream[i + j] != SCENE_STATE_PREFIX[j]) {
+                    match = false;
+                    break;
+                }
+            }
+            if (!match) continue;
+            int scene = stream[i + SCENE_STATE_PREFIX.length] & 0xFF;
+            if (scene <= SCENE_CONCERT) found = scene;
+        }
+        return found;
+    }
+
+    public static String sceneLabel(int scene) {
+        switch (scene) {
+            case SCENE_THEATER: return "有声剧场";
+            case SCENE_CINEMA: return "电影院";
+            case SCENE_CONCERT: return "音乐厅";
+            case SCENE_DEFAULT:
+            default: return "默认空间";
+        }
+    }
+
     /** CRC-16/XMODEM：poly 0x1021，初值 0，无反射，无最终异或。 */
     static int crc16Xmodem(byte[] data, int len) {
         return crc16Xmodem(data, 0, len);
@@ -334,12 +400,68 @@ public final class HuaweiSpatial {
     // ---------------------------------------------------------------------
 
     /**
-     * 手机端空间渲染（当前 L2HC 链路方案）：
+     * 华为原版（耳机端）独立空间音频：写 0x18 = mode（0 关 / 1 头部跟踪 / 2 固定）并回读确认，
+     * 非关闭时再写场景音效 0x18/0x03，然后关闭 SPP 会话（耳机固件自行渲染与 IMU 跟踪，
+     * 不需要常驻连接）。华为固件只在 AAC 链路上真正启用该引擎；L2HC 下写入只保存设置、
+     * 不会产生头随动，所以调用方（App）会先把链路切到 AAC。
+     */
+    public static Result configureNative(BluetoothDevice device, int mode, int scene) {
+        if (device == null) return new Result(false, false, MODE_UNKNOWN, "no_device");
+        final int safeMode = (mode < MODE_OFF || mode > MODE_FIXED) ? MODE_OFF : mode;
+        final int safeScene = (scene < SCENE_DEFAULT || scene > SCENE_CONCERT)
+                ? SCENE_DEFAULT : scene;
+        Session session = null;
+        try {
+            session = obtain(device);
+            session.clearRx();
+            // 原生模式由耳机端渲染并跟踪，手机端不再经 PoseLink 喂头姿，避免二次处理。
+            poseForward = false;
+            poseSwitchAck = -2;
+            session.write(buildSetFrame(safeMode));
+            byte[] rx = session.waitForState(READ_WINDOW_MS);
+            int reported = parseState(rx);
+            if (reported != safeMode) {
+                // 写操作的回报没等到：补一次查询，确认耳机当前真实状态。
+                session.clearRx();
+                session.write(buildQueryFrame());
+                rx = session.waitForState(READ_WINDOW_MS);
+                reported = parseState(rx);
+            }
+            final boolean confirmed = reported == safeMode;
+            String detail = confirmed ? "native_confirmed"
+                    : (reported == MODE_UNKNOWN ? "no_state_readback"
+                            : "earbud_reports_" + label(reported));
+            boolean sceneConfirmed = false;
+            if (safeMode != MODE_OFF) {
+                session.clearRx();
+                session.write(buildSceneFrame(safeScene));
+                byte[] sx = session.waitForScene(READ_WINDOW_MS);
+                sceneConfirmed = parseScene(sx) == safeScene;
+                detail += " scene=" + safeScene + (sceneConfirmed ? "_confirmed" : "_unconfirmed");
+            }
+            final String via = session.label;
+            drop(device);
+            session = null;
+            Log.w(TAG, "stage=spatial event=huawei_native mode=" + safeMode
+                    + " reported=" + reported + " confirmed=" + confirmed
+                    + " scene=" + safeScene + " scene_confirmed=" + sceneConfirmed
+                    + " via=" + via);
+            return new Result(true, confirmed, reported, detail);
+        } catch (Exception error) {
+            Log.w(TAG, "stage=spatial event=huawei_native_error error="
+                    + error.getClass().getSimpleName());
+            if (session != null) drop(device);
+            return new Result(false, false, MODE_UNKNOWN,
+                    error.getClass().getSimpleName());
+        }
+    }
+
+    /**
+     * 手机端空间渲染（L2HC 链路回退方案，也是关闭空间音效时把耳机端 0x18 归零的入口）：
      *   - 耳机端 0x18 空间模式写 0（关闭耳机固件渲染，避免与手机 Dolby 阶段叠加）；
      *   - 头部跟踪：同一 SPP 会话发 43/88 使能耳机 IMU 43/89 四元数流，后续样本经
      *     PoseLink 转发给蓝牙进程的 Dolby 阶段；
-     *   - 固定/关闭：发 43/88 关闭头姿流，并把姿态归零。
-     * 不依赖 codec 切换、不需要 AAC，L2HC 96 kHz / 640 / 960 档位完全不受影响。
+     *   - 固定/关闭：发 43/88 关闭头姿流并把姿态归零；关闭/固定不保留 SPP 会话。
      */
     public static Result configurePhoneRenderer(BluetoothDevice device, int mode) {
         if (device == null) return new Result(false, false, MODE_UNKNOWN, "no_device");
@@ -359,9 +481,15 @@ public final class HuaweiSpatial {
                 PoseLink.send(0f, 0f);
             }
             session.write(buildStreamSwitchFrame(tracking));
+            final String via = session.label;
+            if (!tracking) {
+                // 非头部跟踪不需要常驻 SPP：常驻会话会干扰 L2HC 码率锁定。
+                drop(device);
+                session = null;
+            }
             Log.w(TAG, "stage=spatial event=phone_renderer mode=" + mode
                     + " earbud_mode=" + reported + " earbud_off=" + earbudOff
-                    + " pose_stream=" + tracking + " via=" + session.label);
+                    + " pose_stream=" + tracking + " via=" + via);
             return new Result(true, earbudOff, reported,
                     earbudOff ? "phone_renderer" : "earbud_mode_not_off");
         } catch (Exception error) {
@@ -718,6 +846,25 @@ public final class HuaweiSpatial {
                 while (true) {
                     byte[] snapshot = rx.toByteArray();
                     if (parseState(snapshot) != MODE_UNKNOWN) return snapshot;
+                    long left = deadline - System.currentTimeMillis();
+                    if (left <= 0) return snapshot;
+                    try {
+                        lock.wait(left);
+                    } catch (InterruptedException error) {
+                        Thread.currentThread().interrupt();
+                        return snapshot;
+                    }
+                }
+            }
+        }
+
+        /** 等待出现可解析的场景音效状态帧（2B B4 ... 18 03 01 [scene]）。 */
+        byte[] waitForScene(int timeoutMs) {
+            long deadline = System.currentTimeMillis() + timeoutMs;
+            synchronized (lock) {
+                while (true) {
+                    byte[] snapshot = rx.toByteArray();
+                    if (parseScene(snapshot) >= 0) return snapshot;
                     long left = deadline - System.currentTimeMillis();
                     if (left <= 0) return snapshot;
                     try {

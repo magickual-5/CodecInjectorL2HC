@@ -24,8 +24,8 @@
     <string name="bitrate_960">960 kbps</string>
     <string name="bitrate_note">640 / 960 属于超频档：若耳机只声明 320，码流可能被拒或变静音。请以「实际码率」为准。</string>
 
-    <string name="link_header">L2HC 链路格式（对应开发者选项）</string>
-    <string name="link_hint">编解码器 / 采样率 / 位深，等同开发者选项「蓝牙音频编解码器」里的各项。链路固定 L2HC：本机播放中原地切 AAC 会冻结 A2DP 导致耳机无声；空间音效已改为 L2HC 下由手机端 Dolby 渲染，无需切到 AAC。</string>
+    <string name="link_header">链路格式与编解码器（对应开发者选项）</string>
+    <string name="link_hint">编解码器 / 采样率 / 位深，等同开发者选项「蓝牙音频编解码器」里的各项。开启空间音效时 App 会把链路切到 AAC（华为耳机原版独立空间音频只在 AAC 上由耳机端渲染）；点任意码率档（320/640/960）会切回 L2HC 高码率，空间音效自动改用手机端 Dolby 渲染。</string>
     <string name="link_codec_label">编解码器</string>
     <string name="codec_l2hc">L2HC</string>
     <string name="codec_aac">AAC</string>
@@ -43,14 +43,20 @@
     <string name="rate_sent_note">采样率请求已发送：L2HC 连接立即重协商，否则切回 L2HC 时生效。</string>
     <string name="codec_sent_note">已请求 L2HC；若当前不是 L2HC，会断开并重连 A2DP 重建链路。</string>
 
-    <string name="spatial_header">空间音效与头部追踪（手机端渲染）</string>
-    <string name="spatial_hint">L2HC 链路不再切换 AAC：空间音效由手机端 Dolby 阶段在编码前渲染。头部跟踪时 App 经 SPP 发 43/88 使能耳机 IMU 头姿流，43/89 四元数经 PoseLink 实时驱动声场；耳机端 0x18 保持关闭以避免二次渲染。关闭/固定模式释放 SPP 会话；固定声场不使用头姿。</string>
+    <string name="spatial_header">空间音效与头部追踪（华为原版）</string>
+    <string name="spatial_hint">点「头部跟踪 / 固定」会把链路切到 AAC，并向耳机写入华为原版空间模式 0x18（1=头部跟踪 / 2=固定）与场景音效 0x18/0x03：声场与头随动全部由耳机固件和耳机 IMU 完成，手机端不再渲染。点任意码率档会切回 L2HC 高码率，此时空间音效自动回落为手机端 Dolby 渲染（头姿取自耳机 43/89 经 PoseLink 送入）。「关闭」会把耳机 0x18 归零并切回 L2HC。</string>
     <string name="spatial_off">关闭</string>
     <string name="spatial_head">头部跟踪</string>
     <string name="spatial_fixed">固定</string>
     <string name="spatial_unknown">尚未开启空间音效</string>
     <string name="spatial_refresh">读取耳机状态</string>
     <string name="spatial_head_motion">耳机头姿读数：仅「头部跟踪」模式开启时显示</string>
+    <string name="spatial_engine_unknown">空间音效引擎：等待链路状态…</string>
+    <string name="spatial_scene_label">场景音效（仅华为原版耳机端渲染时生效）</string>
+    <string name="scene_default">默认空间</string>
+    <string name="scene_theater">有声剧场</string>
+    <string name="scene_cinema">电影院</string>
+    <string name="scene_concert">音乐厅</string>
 
-    <string name="footer">码率由蓝牙进程作用于 L2HC 编码器；空间音效由手机端 Dolby 阶段渲染、耳机 IMU 提供头姿。需启用 LSPosed 模块。</string>
+    <string name="footer">码率由蓝牙进程作用于 L2HC 编码器（320/640/960 需 L2HC 链路）；华为原版空间音效与头部跟踪在 AAC 链路上由耳机端渲染，L2HC 下自动回落到手机端 Dolby 渲染。需启用 LSPosed 模块。</string>
 </resources>

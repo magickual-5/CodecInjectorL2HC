@@ -10,6 +10,7 @@
 #include <link.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/system_properties.h>
 #include <unistd.h>
 
 #include "elf_symbols.h"
@@ -49,6 +50,9 @@ void* scb_by_hdl_backup;
 void* write_req_backup;
 void* header_backup;
 void* timestamp_backup;
+void* is_aidl_enabled_backup;
+uintptr_t image_base;
+uint32_t aidl_bypass_hits;
 BaseConstruct base_construct;
 BaseDestroy base_destroy;
 SizedDelete sized_delete;
@@ -589,6 +593,62 @@ void install_write_req(uintptr_t base) {
     info("write_req_installed", 1, 0);
 }
 
+// 本 ROM（HyperOS 4）的 BtifAvStateMachine::StateOpened::ProcessEvent 在 reconfig 完成后用
+//   IsActivePeer() && bluetooth::audio::a2dp::is_aidl_enabled() && !global[0xf3492c]
+// 决定是否走 MIUI 私有旁路「Reconfig done - Ignore calling startSession(), just update codec
+// to audio HAL」：它只调用 setup_codec 而不重建 HAL 会话，导致 A2DP 写路径冻结（耳机无声、
+// 播放器照走，播放中原地切 codec / 切采样率必现）。AOSP（华为栈也是）同位置走的是
+//   btif_a2dp_source_start_session() → setup_codec → start_session → 通知框架
+// 的完整恢复链（见 docs/codec-switch-fix-plan.md §4.9）。
+//
+// 只在这一个调用点（LR == 基址 + 0x6ada30）让 is_aidl_enabled() 返回 false，把 ROM 推回
+// AOSP 分支，由 ROM 自己完成会话重建；其它调用点原样透传，不碰传输选择。
+// 可用 persist.codecinjector.aidl_bypass=0 关闭以便对照。
+constexpr uintptr_t kMiuiReconfigCallLr = 0x6ada30;
+using IsAidlEnabled = bool (*)();
+bool aidl_bypass_enabled() {
+    static const bool enabled = [] {
+        char value[PROP_VALUE_MAX] = {0};
+        const int n = __system_property_get("persist.codecinjector.aidl_bypass", value);
+        return n <= 0 || value[0] != '0';
+    }();
+    return enabled;
+}
+bool route_is_aidl_enabled() {
+    const bool original = is_aidl_enabled_backup
+            ? reinterpret_cast<IsAidlEnabled>(is_aidl_enabled_backup)() : true;
+    if (!original || !image_base || !aidl_bypass_enabled()) return original;
+    const uintptr_t caller = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    if (caller != image_base + kMiuiReconfigCallLr) return true;
+    const uint32_t hits = __atomic_fetch_add(&aidl_bypass_hits, 1U, __ATOMIC_RELAXED) + 1;
+    if (hits <= 8U || hits % 32U == 0U) {
+        info("aidl_bypass", static_cast<int>(hits), static_cast<int>(caller - image_base));
+    }
+    return false;
+}
+void install_aidl_bypass(uintptr_t base) {
+    image_base = base;
+    if (!aidl_bypass_enabled()) {
+        info("aidl_bypass_disabled", 0, 0);
+        return;
+    }
+    void* target = nullptr;
+    SymbolQuery query[] = {
+        {"_ZN9bluetooth5audio4a2dp15is_aidl_enabledEv", &target},
+    };
+    if (resolve_symbols(kImage, base, query, 1) != 1 || !target) {
+        info("aidl_bypass_unavailable", 0, 0);
+        return;
+    }
+    if (hook(target, reinterpret_cast<void*>(&route_is_aidl_enabled),
+             &is_aidl_enabled_backup) != 0 || !is_aidl_enabled_backup) {
+        if (is_aidl_enabled_backup) unhook(target);
+        info("aidl_bypass_hook_failed", 0, 0);
+        return;
+    }
+    info("aidl_bypass_installed", static_cast<int>(kMiuiReconfigCallLr & 0xFFFF), 0);
+}
+
 // Keeps the codecs whose encoder could be loaded.
 size_t bind_codecs(const StackApi& stack) {
     const CodecPlugin* const* list = nullptr;
@@ -694,6 +754,7 @@ void install() {
     install_generic_encoder(image.base);
     install_start_req(image.base);
     install_write_req(image.base);
+    install_aidl_bypass(image.base);
 }
 void library_loaded(const char* name, void*) {
     if (!name) return;
