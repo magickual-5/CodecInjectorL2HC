@@ -122,3 +122,9 @@ extern "C" __attribute__((visibility("default"), used)) JNIEXPORT jint JNICALL
 Java_io_github_wxxsfxyzm_codecinjector_l2hc_L2hcNative_nativeLastPacketCount(JNIEnv*, jclass) {
     return static_cast<jint>(l2hc::last_packet_count());
 }
+
+// 最近一帧按 stream_mtu 切出的 AVDTP 分片数（每片已预置 0x01/0x00 L2HC 头）。
+extern "C" __attribute__((visibility("default"), used)) JNIEXPORT jint JNICALL
+Java_io_github_wxxsfxyzm_codecinjector_l2hc_L2hcNative_nativeLastFragmentCount(JNIEnv*, jclass) {
+    return static_cast<jint>(l2hc::last_fragment_count());
+}

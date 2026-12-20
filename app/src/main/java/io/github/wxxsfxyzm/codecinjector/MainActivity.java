@@ -59,6 +59,7 @@ public final class MainActivity extends Activity {
     private static final String EXTRA_LAST_FRAME_MS = "last_frame_ms";
     private static final String EXTRA_FRAME_BYTES = "frame_bytes";
     private static final String EXTRA_PACKET_COUNT = "packet_count";
+    private static final String EXTRA_FRAGMENT_COUNT = "fragment_count";
     private static final String EXTRA_SPATIAL = "spatial";
     private static final String EXTRA_CODEC = "codec";
     private static final String EXTRA_RATE_HZ = "rate_hz";
@@ -119,6 +120,7 @@ public final class MainActivity extends Activity {
     private int readbackKbps;
     private int frameBytes;
     private int packetCount;
+    private int fragmentCount;
     private int lastFrameMs = Integer.MAX_VALUE;
     private boolean stateReceived;
     // 用户在本次 Activity 生命周期内是否主动点过码率。点过之后就不再让
@@ -507,11 +509,14 @@ public final class MainActivity extends Activity {
             readbackBitrate.setTextColor(0xFF8B96A8);
         }
 
-        // 封包形状：一帧一包才是正确的（由栈做 RTP 兼容分片）。
-        // 包数 > 1 说明帧被自己切片，高码率必然断续/无声。
+        // 封包形状：驱动层一帧只交一个 BT_HDR（packetCount 恒为 1），
+        // 超过 stream_mtu 时由栈切成 fragmentCount 个 AVDTP 分片，
+        // 每片开头的 L2HC 头（首片 0x01 / 续片 0x00）已由 native 预置。
         if (frameBytes > 0) {
-            frameShape.setText("帧形状：" + frameBytes + " B / " + packetCount + " 包"
-                    + (packetCount == 1 ? "（一帧一包，正确）" : "（被切片，异常）"));
+            String shape = "帧形状：" + frameBytes + " B / " + packetCount + " 包"
+                    + (fragmentCount > 0 ? " · 栈分 " + fragmentCount + " 片（每片带头）" : "")
+                    + (packetCount == 1 ? "，正确" : "，异常：被自己切片");
+            frameShape.setText(shape);
             frameShape.setTextColor(packetCount == 1 ? 0xFF69C07A : 0xFFFF8A65);
         } else {
             frameShape.setText(R.string.frame_shape_unknown);
@@ -651,6 +656,7 @@ public final class MainActivity extends Activity {
                     readbackKbps = intent.getIntExtra(EXTRA_READBACK_KBPS, 0);
                     frameBytes = intent.getIntExtra(EXTRA_FRAME_BYTES, 0);
                     packetCount = intent.getIntExtra(EXTRA_PACKET_COUNT, 0);
+                    fragmentCount = intent.getIntExtra(EXTRA_FRAGMENT_COUNT, 0);
                     lastFrameMs = intent.getIntExtra(EXTRA_LAST_FRAME_MS, Integer.MAX_VALUE);
                     String codec = intent.getStringExtra(EXTRA_CURRENT_CODEC);
                     if (codec != null) currentCodec = codec;

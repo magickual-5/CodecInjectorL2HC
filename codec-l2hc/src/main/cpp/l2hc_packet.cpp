@@ -15,91 +15,78 @@ Packetizer::Packetizer(uint16_t mtu, Allocate allocate, Enqueue enqueue)
     size_t limit = mtu > reserve ? mtu - reserve : 128;
     if (limit > kMaxFrameBytes) limit = kMaxFrameBytes;
     if (limit > kPayloadMax - kPayloadHeaderSize) limit = kPayloadMax - kPayloadHeaderSize;
-    // 只用于 effective_frame_size() 与旧自分片回退路径，不再限制单帧长度。
+    // 只用于 effective_frame_size()；值必须与历史一致（mtu - 13），不惊动 MTU 协商。
     mtu_capacity_ = limit;
-    // 一帧一包模式的上限：受 BT_HDR 缓冲区和 kMaxFrameBytes 双重约束。
+    // 栈分片的真实预算：PeerParams.mtu 就是 bta_av 的 stream_mtu（已扣掉 12B RTP 头），
+    // bta_av_data_path 会把交给它的 payload 按 stream_mtu 切成多个 RTP 兼容分片。
+    stream_mtu_ = mtu < 16 ? 16 : static_cast<size_t>(mtu);
+    // 一帧多片时会多出 (片数-1) 字节的续片头，按最保守的单片余量留出上限。
     frame_capacity_ = kMaxFrameBytes < kPayloadMax - kPayloadHeaderSize
                               ? kMaxFrameBytes
                               : kPayloadMax - kPayloadHeaderSize;
 }
 
-// 构造并发出一个包。包所有权始终归 enqueue 回调（成功失败都一样），
-// 所以每次尝试都重新分配、重新填充，绝不复用已经交出去的指针。
+// 构造并交给栈一个媒体包。包所有权始终归 enqueue 回调（成功失败都一样），
+// 失败时下一次调用会重新分配，绝不复用已经交出去的指针。
 //
-// 一帧一包模式下 offset=0、chunk=完整帧长、first_fragment=true；
-// 旧自分片模式下 chunk<=mtu_capacity_，续片 first_fragment=false。
-static bool send_fragment(Allocate allocate, Enqueue enqueue, const uint8_t* frame,
-                          size_t offset, size_t chunk, uint32_t timestamp,
-                          bool first_fragment, uint32_t pcm_bytes, uint32_t* ok) {
-    auto* packet = static_cast<BtHdr*>(allocate(kBufferBytes));
-    if (!packet) return false;
+// staged payload 按 stream_mtu 对齐：
+//   第 0 片：[0x01][帧前 mtu-1 字节]                （正好 mtu 字节）
+//   第 k 片：[0x00][后续 mtu-1 字节]                 （最后一片可短）
+// 栈的 bta_av_data_path 按 stream_mtu 逐片切字节并各加 12B RTP 头：
+// 共享 timestamp、仅最后一片置 marker；由于每个边界都已放好 L2HC 头，
+// 对方收到的每一片都以正确 payload 头开头，整帧无误码。
+bool Packetizer::emit(const uint8_t* frame, size_t size, uint32_t pcm_bytes,
+                      uint32_t frame_samples) {
+    if (!allocate_ || !enqueue_ || !frame || size == 0 || size > kMaxFrameBytes) return false;
+    const size_t per_fragment = stream_mtu_ - kPayloadHeaderSize;
+    if (per_fragment == 0) {
+        ++enqueue_fail_;
+        return false;
+    }
+    const size_t fragments = (size + per_fragment - 1) / per_fragment;
+    const size_t staged_len = size + fragments;  // 每片 1 字节 L2HC payload 头
+    if (staged_len > kPayloadMax) {
+        // 缓冲区放不下：整帧失败，不推进 RTP 时钟。
+        ++enqueue_fail_;
+        return false;
+    }
+
+    auto* packet = static_cast<BtHdr*>(allocate_(kBufferBytes));
+    if (!packet) {
+        ++enqueue_fail_;
+        return false;
+    }
     memset(packet, 0, sizeof(BtHdr) + kMediaOffset);
-    // 发出的 payload 只有 1 字节 L2HC 头 + 帧数据。AVDTP media 路径
-    // 把 12 字节 RTP 头写进预留区；legacy port 也是这么做的
-    // （pump_strip_rtp）。这里若再写 RTP，空中会出现两个 80 60 头，
-    // 对方在约 32 帧后 ABORT。
-    packet->len = static_cast<uint16_t>(kPayloadHeaderSize + chunk);
+    // 发出的 payload 只有 L2HC 分片（每片自带 1 字节头）。AVDTP media 路径
+    // 把 12 字节 RTP 头写进预留区；这里若再写 RTP，空中会出现两个 80 60 头。
+    packet->len = static_cast<uint16_t>(staged_len);
     packet->offset = kMediaOffset;
     packet->layer_specific = 0;
     auto* data = reinterpret_cast<uint8_t*>(packet + 1);
     // A2DP_GetPacketTimestamp 从包头部读时间戳。
-    memcpy(data, &timestamp, sizeof(timestamp));
-    // staged payload 开头的 1 字节 L2HC payload 头：
-    // 首分片 0x01，续片 0x00。重发沿用同一个 first_fragment 标记。
-    uint8_t* payload = data + kMediaOffset;
-    payload[0] = first_fragment ? 0x01 : 0x00;
-    memcpy(payload + kPayloadHeaderSize, frame + offset, chunk);
-    if (enqueue(packet, 1, pcm_bytes)) {
-        ++*ok;
-        return true;
-    }
-    return false;
-}
+    memcpy(data, &timestamp_, sizeof(timestamp_));
 
-bool Packetizer::emit(const uint8_t* frame, size_t size, uint32_t pcm_bytes,
-                      uint32_t frame_samples) {
-    if (!allocate_ || !enqueue_ || !frame || size == 0 || size > kMaxFrameBytes) return false;
+    uint8_t* staged = data + kMediaOffset;
+    size_t out = 0;
+    size_t in = 0;
+    for (size_t i = 0; i < fragments; ++i) {
+        staged[out++] = (i == 0) ? 0x01 : 0x00;
+        const size_t remain = size - in;
+        const size_t take = remain > per_fragment ? per_fragment : remain;
+        memcpy(staged + out, frame + in, take);
+        out += take;
+        in += take;
+    }
+
     last_frame_bytes_ = size;
+    last_fragment_count_ = static_cast<uint32_t>(fragments);
     last_packet_count_ = 0;
-
-    // 新路径：一个编码帧只交一个 BT_HDR 给栈，由 bta_av_data_path 做
-    // RTP-compatible fragmentation（超过 stream_mtu 时共享 timestamp、
-    // 只有最后一个分片置 marker bit）。这样帧边界由 RTP marker 表达，
-    // 不会出现「两个各自带 RTP 头的独立媒体包」被对方当成两帧解析。
-    if (kSinglePacketPerFrame) {
-        if (size > frame_capacity_) {  // 缓冲区不够：整帧失败，不推进 RTP 时钟
-            ++enqueue_fail_;
-            return false;
-        }
-        uint32_t before = enqueue_ok_;
-        if (!send_fragment(allocate_, enqueue_, frame, 0, size, timestamp_,
-                           true, pcm_bytes, &enqueue_ok_)) {
-            ++enqueue_fail_;
-            return false;
-        }
-        last_packet_count_ = static_cast<uint32_t>(enqueue_ok_ - before);
-        pending_samples_ = frame_samples;
-        return true;
+    uint32_t before = enqueue_ok_;
+    if (!enqueue_(packet, 1, pcm_bytes)) {
+        ++enqueue_fail_;
+        return false;
     }
-
-    // 回退路径：自己按 MTU 切片（kSinglePacketPerFrame=false 时才走）。
-    size_t offset = 0;
-    bool first_fragment = true;
-    while (offset < size) {
-        const size_t chunk = size - offset > mtu_capacity_ ? mtu_capacity_ : size - offset;
-        bool sent = false;
-        for (int attempt = 0; attempt < kMaxFragmentAttempts && !sent; ++attempt) {
-            sent = send_fragment(allocate_, enqueue_, frame, offset, chunk, timestamp_,
-                                 first_fragment, pcm_bytes, &enqueue_ok_);
-            if (sent) ++last_packet_count_;
-        }
-        if (!sent) {
-            ++enqueue_fail_;
-            return false;
-        }
-        first_fragment = false;
-        offset += chunk;
-    }
+    last_packet_count_ = static_cast<uint32_t>(enqueue_ok_ - before);
     pending_samples_ = frame_samples;
     return true;
 }

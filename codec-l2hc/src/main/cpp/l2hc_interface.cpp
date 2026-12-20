@@ -62,7 +62,7 @@ constexpr uint64_t kAbrCooldownUs = 60ULL * 1000 * 1000;  // 降档后 60 秒冷
 // 固定高档位（>=528 kbps）的 ACL 拥塞护栏。
 // 2026-12-19 真机回退：该护栏会让用户明确选的 960 在 ACL 抖动时自动掉到 320，
 // 而用户反馈华为原版（无此护栏）在同码率下并不断续。说明降档比偶发丢帧更不可接受，
-// 且 960/640 的断续另有根因（见 kMaxFragmentAttempts 的回退说明）。
+// 且 960/640 的断续另有根因（见 l2hc_packet.h 的分片头说明）。
 // false = 固定档位完全不自动降档，用户选什么就跑什么；自适应档仍由 abr_evaluate 管理。
 constexpr bool kHighTierGuard = false;
 constexpr uint32_t kGuardMinKbps = 528;
@@ -96,6 +96,16 @@ constexpr uint32_t kTxQueueHardLimit = 24;
 // 单次回调最多补发 2 帧（原为 4）。960 档一帧 1201 B、栈还要拆 2 片，
 // 4 帧补发 = 8 个 AVDTP 写请求瞬时灌入，远超 bta_av 的 a2dp_list 缓冲。
 constexpr uint32_t kMaxDuePerTick = 2;
+
+// due 取整方式（640/960 平滑优化）。
+// false = 历史行为：elapsed / 10ms 向下取整。本 ROM 约每 13 个 tick 有一次
+//   19 ms 空档：当这个 19 ms 回调恰好赶上取整余数很小的周期时只补 1 帧
+//   （19/10=1），耳机侧出现一次 19 ms 的帧间隔，随后某轮回调再补 2 帧追回；
+//   对 10 ms 帧序列就是周期性的到达抖动（640 上表现为「发紧/一断一断」）。
+// true = 四舍五入：19 ms 空档的 elapsed=19 ms → (19+5)/10=2 必补 2 帧，
+//   帧间隔稳定在 9~11 ms；长期平均仍严格 100 帧/秒（时钟只按实际发出的
+//   slot 数推进，不会漂移）。
+constexpr bool kPacingRoundNearest = true;
 
 // 用协商到的掩码重建阶梯。掩码为空时退回 320 kbps 一档。
 void build_ladder(uint16_t mask) {
@@ -484,7 +494,9 @@ void send_frames(uint64_t /*timestamp_us*/) {
     if (pacing_clock == 0) pacing_clock = now;
     const uint64_t elapsed = now > pacing_clock ? now - pacing_clock : 0;
     const uint64_t slot = static_cast<uint64_t>(kIntervalMs) * 1000;
-    uint32_t due = static_cast<uint32_t>(elapsed / slot);
+    uint32_t due = kPacingRoundNearest
+            ? static_cast<uint32_t>((elapsed + slot / 2) / slot)
+            : static_cast<uint32_t>(elapsed / slot);
     // 长时间停顿（AVRCP 暂停 / codec 重启）不能一口气倒出一堆陈旧帧。
     // 重新锚定到当前时刻，只发一帧新鲜帧。pacing_clock 回退一个 slot，
     // 循环末尾再按「已处理的 slot 数」统一推进，正好落到 now。
@@ -570,11 +582,19 @@ void send_frames(uint64_t /*timestamp_us*/) {
         // dropped 应为 0、tx_queue_high 应远小于 24。
         if ((raw_read_logs & 0x3ff) == 0) {
             info("pacing", static_cast<int>(emitted), static_cast<int>(catchup_frames));
-            // a=最近一帧压缩长度(B), b=该帧交给栈的媒体包数(1=一帧一包)。
+            // a=最近一帧压缩长度(B), b=该帧交给栈的 BT_HDR 数(恒为 1；每片 L2HC 头由
+            // packetizer 预置在 staged payload 里，见 l2hc_frame_frags)。
             // 640 档应约 800 B、960 档约 1200 B，且 b 恒为 1；
             // b>1 说明封包被切片，帧边界语义又坏了。
             info("l2hc_frame_shape", static_cast<int>(packets.last_frame_bytes()),
                  static_cast<int>(packets.last_packet_count()));
+            // 分片布局：a=最近一帧被栈切出的 AVDTP 分片数、b=交给栈的 staged 长度(B)。
+            // 320 档应 1 片（帧长+1）；640 档取决于 stream_mtu：≥814 时 1 片，低于则 2 片；
+            // 960 档通常 2 片。每片开头由 packetizer 预置 0x01/0x00 头，
+            // b = 帧长 + 分片数；若 a 异常增大说明协商 MTU 变小。
+            info("l2hc_frame_frags", static_cast<int>(packets.last_fragment_count()),
+                 static_cast<int>(packets.last_frame_bytes() +
+                                  static_cast<uint32_t>(packets.last_fragment_count())));
             // 窗口内编码耗时：a=平均微秒/帧, b=最慢一帧。96 kHz 下 960 kbps 走
             // 编码库的 HighCost 路径，指令数比 320 高约 41%，用它判断是否逼近 10 ms 预算。
             const int avg_us = encode_us_samples
@@ -708,6 +728,10 @@ uint32_t last_frame_bytes() {
 
 uint32_t last_packet_count() {
     return packets.last_packet_count();
+}
+
+uint32_t last_fragment_count() {
+    return packets.last_fragment_count();
 }
 
 // 距最近一帧输出的毫秒数；从未出帧返回 0xffffffff。

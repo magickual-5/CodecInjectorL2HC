@@ -58,6 +58,9 @@ if (fixed_queue_length(tx_audio_queue) + frames_n >
 2. **补帧收敛**：`kMaxDuePerTick` 从 4 降到 2；`pacing_clock` 按
    `emitted + dropped`（已处理的 slot 数）推进，护栏丢弃的帧同样消耗一个 10 ms 槽；
    长停顿重锚时 `pacing_clock` 回退一个 slot，循环末尾统一推进正好落到 `now`。
+   **2026-12-20 追加**：`due` 取整由向下取整改为四舍五入（`kPacingRoundNearest = true`），
+   19 ms tick 空档的回调会立即补 2 帧，消除周期性 19 ms 帧间隔（见
+   `docs/l2hc-fragment-header-and-pacing-fix.md`）。
 3. **拥塞统计接入**：新增 `congestion_events() = packets.enqueue_fail() + dropped_frames`，
    自适应档（mode 0）与护栏评估都改用它，否则护栏丢帧对 ABR 不可见。固定档位
    （`kHighTierGuard = false`）仍不自动降档。
@@ -67,6 +70,9 @@ if (fixed_queue_length(tx_audio_queue) + frames_n >
    - `l2hc_transport`：`a`=本窗口（约 1024 帧）实际发出的帧数（应约 1024 ≈ 100 帧/秒），
      `b`=本窗口护栏主动丢弃的帧数（健康时应为 0）。
    - `l2hc_queue_peak`：`a`=窗口内 `tx_audio_queue` 峰值，`b`=累计主动丢帧数。
+   - `l2hc_frame_frags`（2026-12-20 新增）：`a`=最近一帧被栈切出的 AVDTP 分片数、
+     `b`=staged 长度（帧长 + 分片数）。每片开头的 L2HC payload 头由 packetizer
+     预置，见 `docs/l2hc-fragment-header-and-pacing-fix.md`。
    - 原有 `pacing`、`l2hc_frame_shape`、`l2hc_emit_error`、`l2hc_bitrate` 保留。
 
 ## 4. 真机判读

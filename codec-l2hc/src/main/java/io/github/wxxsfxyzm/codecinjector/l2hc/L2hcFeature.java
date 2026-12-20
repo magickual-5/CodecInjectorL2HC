@@ -777,11 +777,13 @@ public final class L2hcFeature implements CodecFeature {
         // 最近一帧的封包形状：让界面确认高码率帧是完整交给栈，还是被自己切片。
         int frameBytes = 0;
         int packetCount = 0;
+        int fragmentCount = 0;
         try {
             frameBytes = L2hcNative.nativeLastFrameBytes();
             packetCount = L2hcNative.nativeLastPacketCount();
+            fragmentCount = L2hcNative.nativeLastFragmentCount();
         } catch (Throwable ignored) {
-            // 老版 native 库没有这两个符号时按「未知」处理，不影响主状态回发。
+            // 老版 native 库没有这些符号时按「未知」处理，不影响主状态回发。
         }
         // 显式发给两个包（Settings 开发者选项 + 独立 App），不用隐式广播，
         // 免得被后台广播限制或同名 action 的第三方 receiver 误收。
@@ -796,6 +798,7 @@ public final class L2hcFeature implements CodecFeature {
                     .putExtra(L2hcSettingsQualityBridge.EXTRA_LAST_FRAME_MS, lastFrameMs)
                     .putExtra(L2hcSettingsQualityBridge.EXTRA_FRAME_BYTES, frameBytes)
                     .putExtra(L2hcSettingsQualityBridge.EXTRA_PACKET_COUNT, packetCount)
+                    .putExtra(L2hcSettingsQualityBridge.EXTRA_FRAGMENT_COUNT, fragmentCount)
                     .putExtra(L2hcSettingsQualityBridge.EXTRA_CURRENT_CODEC, currentCodecName)
                     .putExtra(L2hcSettingsQualityBridge.EXTRA_CURRENT_RATE_HZ, currentRateHz)
                     .putExtra(L2hcSettingsQualityBridge.EXTRA_CURRENT_BITS, currentBits);

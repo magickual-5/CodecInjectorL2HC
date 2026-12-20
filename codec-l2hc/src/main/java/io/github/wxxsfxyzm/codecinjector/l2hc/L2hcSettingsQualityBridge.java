@@ -49,6 +49,8 @@ final class L2hcSettingsQualityBridge {
     // 640/960 断续时用它判断帧是不是被自己切片了。
     static final String EXTRA_FRAME_BYTES = "frame_bytes";
     static final String EXTRA_PACKET_COUNT = "packet_count";
+    // 最近一帧按 stream_mtu 切出的 AVDTP 分片数（每片自带 L2HC payload 头）。
+    static final String EXTRA_FRAGMENT_COUNT = "fragment_count";
     // 蓝牙进程 -> 独立 App：codec 重协商/起流后，让 App 重发一次空间音效 SPP 命令。
     // 华为耳机会在音频流重配时把空间模式重置，只靠点按钮时发一次会被冲掉。
     static final String ACTION_SPATIAL_REASSERT =

@@ -41,10 +41,12 @@ uint32_t active_readback_bitrate();
 // 距最近一帧输出的毫秒数；从未出帧返回 0xffffffff。
 // 用于判断采样率切换后 reconfig 是否让音频恢复（帧持续输出）。
 uint32_t ms_since_last_frame();
-// 最近一帧诊断：压缩帧字节数、该帧交给栈的媒体包数（1=一帧一包）。
-// 界面用它确认 640/960 是否真的以完整帧发送、有没有被切片。
+// 最近一帧诊断：压缩帧字节数、该帧交给栈的 BT_HDR 数（恒为 1）、
+// 按 stream_mtu 切出的 AVDTP 分片数（每片自带 L2HC payload 头）。
+// 界面用它确认 640/960 是否真的以完整帧发送、分片是否由栈正确切开。
 uint32_t last_frame_bytes();
 uint32_t last_packet_count();
+uint32_t last_fragment_count();
 
 // 开发者选项的显示档位角色。显示表由「耳机声明的档位 + 固定 320/640/960
 // 中未声明的超频档」去重后生成，角色由档位在声明集合里的位置决定。

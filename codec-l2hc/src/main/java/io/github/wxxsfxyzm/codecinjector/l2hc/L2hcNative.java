@@ -85,4 +85,11 @@ final class L2hcNative {
      * 大于 1 = 封包被自己切片，帧边界语义已坏，高码率会断续/无声。
      */
     static native int nativeLastPacketCount();
+
+    /**
+     * 最近一帧按 stream_mtu 切出的 AVDTP 分片数（320 档 1、640/960 低 MTU 时 2）。
+     * 每片开头已由 native 预置 L2HC payload 头（首片 0x01、续片 0x00），由栈负责
+     * RTP 兼容分片（共享 timestamp、仅末片置 marker）。
+     */
+    static native int nativeLastFragmentCount();
 }
