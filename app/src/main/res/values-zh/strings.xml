@@ -43,14 +43,13 @@
     <string name="codec_sent_note">编解码器请求已发送：链路将原地重协商。</string>
 
     <string name="spatial_header">华为原版空间音效</string>
-    <string name="spatial_hint">经 SPP 写入 2BB4 / feature 18，随后回读耳机状态确认。只有支持「独立空间音频」的机型，在非华为手机上才可能听到头随动效果。</string>
+    <string name="spatial_hint">经 SPP 写入 2BB4 / feature 18 并回读确认（0x0B 是来电头动控制，与空间音频无关）。AAC 链路确认且音频流稳定后才写入；开启期间 App 保持 SPP 会话并周期核验，耳机重置模式会自动重写。只有支持「独立空间音频」的机型才可能听到头随动。</string>
     <string name="spatial_off">关闭</string>
     <string name="spatial_head">头部跟踪</string>
     <string name="spatial_fixed">固定</string>
     <string name="spatial_unknown">尚未读取耳机状态 — 点「读取耳机状态」查询</string>
     <string name="spatial_refresh">读取耳机状态</string>
     <string name="spatial_head_motion">耳机头动读数：仅「头部跟踪」模式开启时显示</string>
-    <string name="spatial_hint">经 SPP 写入 2BB4 / feature 18 并回读确认（0x0B 是来电头动控制，与空间音频无关）。AAC 链路确认且音频流稳定后才写入；开启期间 App 保持 SPP 会话并周期核验，耳机重置模式会自动重写。</string>
 
     <string name="footer">码率由蓝牙进程作用于 L2HC 编码器；空间音效经 SPP 写入并回读确认。需启用 LSPosed 模块。</string>
 </resources>

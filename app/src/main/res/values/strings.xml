@@ -43,14 +43,13 @@
     <string name="codec_sent_note">Codec request sent — the link renegotiates in place.</string>
 
     <string name="spatial_header">Huawei original spatial audio</string>
-    <string name="spatial_hint">Writes 2BB4 / feature 18 over SPP, then reads the earbud state back. Only Unlimited-spatial-audio models render head tracking on non-Huawei phones.</string>
+    <string name="spatial_hint">Writes 2BB4 / feature 18 over SPP and reads it back (0x0B is call head-gesture control, unrelated to spatial audio). The write happens after AAC is confirmed and the stream has settled; the SPP session stays open while spatial audio is on and is re-checked periodically.</string>
     <string name="spatial_off">Off</string>
     <string name="spatial_head">Head tracking</string>
     <string name="spatial_fixed">Fixed</string>
     <string name="spatial_unknown">Earbud state not read yet — tap refresh to query.</string>
     <string name="spatial_refresh">Read earbud state</string>
     <string name="spatial_head_motion">Head motion: shown only while Head tracking is on</string>
-    <string name="spatial_hint">Writes 2BB4 / feature 18 over SPP and reads it back (0x0B is call head-gesture control, unrelated to spatial audio). The write happens after AAC is confirmed and the stream has settled; the SPP session stays open while spatial audio is on and is re-checked periodically.</string>
 
     <string name="footer">Bitrate is applied by the Bluetooth process. Spatial audio is written and read back over SPP. Requires the LSPosed module to be enabled.</string>
 </resources>

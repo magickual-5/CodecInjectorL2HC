@@ -578,11 +578,6 @@ public final class L2hcFeature implements CodecFeature {
         return null;
     }
 
-    /**
-     * App 请求切换编解码器（"l2hc" / "aac"）：与开发者选项的「蓝牙音频编解码器」同一个
-     * 框架 API（setCodecConfigPreference），由栈走标准重协商，不碰 AVDTP 链路。
-     * 空间音效（耳机端独立渲染）要求 AAC，App 会在开启空间音效时请求 "aac"。
-     */
     /** AAC 候选里挑一个它声明支持的采样率（优先 48 kHz）。 */
     private static int aacSampleRate(BluetoothCodecConfig candidate) {
         int rates = candidate.getSampleRate();
@@ -592,6 +587,11 @@ public final class L2hcFeature implements CodecFeature {
         return rates != 0 ? rates : BluetoothCodecConfig.SAMPLE_RATE_48000;
     }
 
+    /**
+     * App 请求切换编解码器（"l2hc" / "aac"）：与开发者选项的「蓝牙音频编解码器」同一个
+     * 框架 API（setCodecConfigPreference），由栈走标准重协商，不碰 AVDTP 链路。
+     * 空间音效（耳机端独立渲染）要求 AAC，App 会在开启空间音效时请求 "aac"。
+     */
     private static void applyCodecRequest(Context context, String codec) {
         BluetoothHost host = hostRef;
         if (host == null) return;
