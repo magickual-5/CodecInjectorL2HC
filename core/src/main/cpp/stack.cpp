@@ -6,6 +6,7 @@
 
 #include <android/log.h>
 #include <dlfcn.h>
+#include <elf.h>
 #include <fcntl.h>
 #include <link.h>
 #include <stdint.h>
@@ -57,6 +58,12 @@ uint32_t aidl_bypass_hits;
 uint32_t aidl_other_calls;
 uint32_t aidl_hook_calls;
 int aidl_bypass_state;   // 0=未尝试 1=符号安装 2=BL解码安装 -1=被禁用 -2=不可用 -3=hook失败
+// MIUI reconfig 私有分支 gate 的 is_aidl_enabled() 调用点返回地址（绝对地址）。
+// 安装前扫描 libbluetooth_jni 的所有 BL 调用，用指令形状定位 gate，按 ROM 版本自适应；
+// 扫描失败时退回静态候选偏移。
+constexpr size_t kMaxAidlGateLrs = 8;
+uintptr_t aidl_gate_lrs[kMaxAidlGateLrs];
+uint32_t aidl_gate_lr_count;
 bool l2hc_select_allowed_flag = true;
 BaseConstruct base_construct;
 BaseDestroy base_destroy;
@@ -619,10 +626,18 @@ void install_write_req(uintptr_t base) {
 //   btif_a2dp_source_start_session() → setup_codec → start_session → 通知框架
 // 的完整恢复链（见 docs/codec-switch-fix-plan.md §4.9）。
 //
-// 只在这一个调用点（LR == 基址 + 0x6ada30）让 is_aidl_enabled() 返回 false，把 ROM 推回
+// 只在 MIUI 私有分支的那一个调用点让 is_aidl_enabled() 返回 false，把 ROM 推回
 // AOSP 分支，由 ROM 自己完成会话重建；其它调用点原样透传，不碰传输选择。
+// 该调用点的返回地址在不同 ROM 构建里有偏移（真机日志 0x6adc4c，旧文档 0x6ada30，
+// 相差 0x21c），所以安装时扫描 libbluetooth_jni 可执行段，用调用后的指令形状识别 gate：
+//   bl is_aidl_enabled
+//   tbz/tbnz w0, #0, ...        ; 条件 2
+//   adrp x*, page
+//   ldrb w*, [x*, #imm]         ; 条件 3：读全局 bool（0xf3492c）
+//   tbnz/tbz w*, #0, ...
+//   movz w*, #0xbae             ; 行号 2990（旧构建有，作为强匹配）
 // 可用 persist.codecinjector.aidl_bypass=0 关闭以便对照。
-constexpr uintptr_t kMiuiReconfigCallLr = 0x6ada30;
+constexpr uintptr_t kMiuiReconfigCallLrCandidates[] = {0x6ada30, 0x6adc4c};
 using IsAidlEnabled = bool (*)();
 bool aidl_bypass_enabled() {
     static const bool enabled = [] {
@@ -632,13 +647,62 @@ bool aidl_bypass_enabled() {
     }();
     return enabled;
 }
+// AArch64 指令形状判定（只用于识别 reconfig gate 调用点）。
+bool insn_tbz_w0_bit0(uint32_t insn) {
+    const uint32_t top = insn >> 24;
+    return (top == 0x36u || top == 0x37u)
+            && (insn & 0x1Fu) == 0u
+            && ((insn >> 19) & 0x1Fu) == 0u;
+}
+bool insn_tbz_any(uint32_t insn) {
+    const uint32_t top = insn >> 24;
+    return top == 0x36u || top == 0x37u || top == 0xB6u || top == 0xB7u;
+}
+bool insn_adrp(uint32_t insn) { return (insn & 0x9F000000u) == 0x90000000u; }
+bool insn_ldrb_uimm(uint32_t insn) { return (insn & 0xFFC00000u) == 0x39400000u; }
+bool insn_movz_w_line(uint32_t insn) {
+    return (insn & 0xFF800000u) == 0x52800000u && ((insn >> 5) & 0xFFFFu) == 0xBAEu;
+}
+bool matches_reconfig_gate(const uint32_t* code, bool* strong) {
+    bool cond_w0 = false;
+    bool adrp_ldrb_tbz = false;
+    bool line_mov = false;
+    for (int i = 0; i < 10; ++i) {
+        const uint32_t insn = code[i];
+        if (insn_tbz_w0_bit0(insn)) cond_w0 = true;
+        if (i + 2 < 10 && insn_adrp(insn) && insn_ldrb_uimm(code[i + 1])
+                && insn_tbz_any(code[i + 2])) {
+            adrp_ldrb_tbz = true;
+        }
+        if (insn_movz_w_line(insn)) line_mov = true;
+    }
+    if (!cond_w0 || !adrp_ldrb_tbz) return false;
+    *strong = line_mov;
+    return true;
+}
 bool route_is_aidl_enabled() {
     __atomic_fetch_add(&aidl_hook_calls, 1U, __ATOMIC_RELAXED);
     const bool original = is_aidl_enabled_backup
             ? reinterpret_cast<IsAidlEnabled>(is_aidl_enabled_backup)() : true;
     if (!image_base) return original;
     const uintptr_t caller = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
-    const bool match = caller == image_base + kMiuiReconfigCallLr;
+    bool match = false;
+    const uint32_t gates = __atomic_load_n(&aidl_gate_lr_count, __ATOMIC_RELAXED);
+    if (gates > 0) {
+        for (uint32_t i = 0; i < gates && i < kMaxAidlGateLrs; ++i) {
+            if (aidl_gate_lrs[i] == caller) {
+                match = true;
+                break;
+            }
+        }
+    } else {
+        for (uintptr_t offset : kMiuiReconfigCallLrCandidates) {
+            if (caller == image_base + offset) {
+                match = true;
+                break;
+            }
+        }
+    }
     if (!match) {
         const uint32_t n = __atomic_fetch_add(&aidl_other_calls, 1U, __ATOMIC_RELAXED) + 1;
         if (n <= 4U) {
@@ -654,12 +718,12 @@ bool route_is_aidl_enabled() {
     }
     return false;
 }
-// 从已知调用点 base + 0x6ada2c 的 BL 指令直接解码 is_aidl_enabled() 目标地址。
+// 从已知候选调用点（LR-4 处的 BL 指令）直接解码 is_aidl_enabled() 目标地址。
 // 这条路径不依赖符号表：ROM 剥离局部符号 / MiniDebugInfo 缺条目时仍能定位到
 // 那一个函数（只 hook 它并按调用点 LR 区分，其它调用点原样透传）。
-void* resolve_aidl_target_by_call(uintptr_t base) {
-    if (kMiuiReconfigCallLr < 4) return nullptr;
-    const uintptr_t call_site = base + kMiuiReconfigCallLr - 4;
+void* decode_bl_candidate(uintptr_t base, uintptr_t lr_offset) {
+    if (lr_offset < 4) return nullptr;
+    const uintptr_t call_site = base + lr_offset - 4;
     const uint32_t insn = *reinterpret_cast<const uint32_t*>(call_site);
     // AArch64 BL: 31..26 = 100101, imm26 << 2 是相对 call_site 的字节偏移。
     if ((insn & 0xFC000000u) != 0x94000000u) return nullptr;
@@ -669,6 +733,53 @@ void* resolve_aidl_target_by_call(uintptr_t base) {
     const uintptr_t dest = call_site + static_cast<uintptr_t>(delta);
     if (dest <= base || dest >= base + 0x08000000u) return nullptr;
     return reinterpret_cast<void*>(dest);
+}
+void* resolve_aidl_target_by_call(uintptr_t base) {
+    for (uintptr_t offset : kMiuiReconfigCallLrCandidates) {
+        void* target = decode_bl_candidate(base, offset);
+        if (target) return target;
+    }
+    return nullptr;
+}
+struct AidlGateScan {
+    uintptr_t target;
+    uintptr_t strong[kMaxAidlGateLrs];
+    size_t strong_count;
+    uintptr_t weak[kMaxAidlGateLrs];
+    size_t weak_count;
+};
+int scan_aidl_calls(dl_phdr_info* info, size_t, void* context) {
+    if (!info->dlpi_name || strcmp(info->dlpi_name, kImage) != 0) return 0;
+    auto* scan = static_cast<AidlGateScan*>(context);
+    for (ElfW(Half) i = 0; i < info->dlpi_phnum; ++i) {
+        const ElfW(Phdr)& ph = info->dlpi_phdr[i];
+        if (ph.p_type != PT_LOAD || (ph.p_flags & PF_X) == 0) continue;
+        const uintptr_t begin = info->dlpi_addr + ph.p_vaddr;
+        const uintptr_t end = begin + ph.p_memsz;
+        for (uintptr_t addr = begin; addr + 4 <= end; addr += 4) {
+            const uint32_t insn = *reinterpret_cast<const uint32_t*>(addr);
+            if ((insn & 0xFC000000u) != 0x94000000u) continue;
+            int32_t imm = static_cast<int32_t>(insn & 0x03FFFFFFu);
+            if (imm & 0x02000000) imm |= static_cast<int32_t>(~0x03FFFFFFu);
+            const uintptr_t dest = addr
+                    + static_cast<uintptr_t>(static_cast<intptr_t>(imm) * 4);
+            if (dest != scan->target) continue;
+            const uintptr_t lr = addr + 4;
+            if (lr + 10 * 4 > end) break;
+            bool strong = false;
+            if (!matches_reconfig_gate(reinterpret_cast<const uint32_t*>(lr), &strong)) {
+                continue;
+            }
+            if (strong) {
+                if (scan->strong_count < kMaxAidlGateLrs) {
+                    scan->strong[scan->strong_count++] = lr;
+                }
+            } else if (scan->weak_count < kMaxAidlGateLrs) {
+                scan->weak[scan->weak_count++] = lr;
+            }
+        }
+    }
+    return 0;
 }
 void install_aidl_bypass(uintptr_t base) {
     image_base = base;
@@ -693,6 +804,29 @@ void install_aidl_bypass(uintptr_t base) {
         info("aidl_bypass_unavailable", 0, 0);
         return;
     }
+    // 定位 MIUI reconfig gate 调用点（按 ROM 自适应，不写死单一偏移）。
+    AidlGateScan scan{};
+    scan.target = reinterpret_cast<uintptr_t>(target);
+    dl_iterate_phdr(scan_aidl_calls, &scan);
+    info("aidl_gate_scan", static_cast<int>(scan.strong_count),
+         static_cast<int>(scan.weak_count));
+    const uintptr_t* chosen = nullptr;
+    size_t gate_count = 0;
+    if (scan.strong_count > 0) {
+        chosen = scan.strong;
+        gate_count = scan.strong_count;
+    } else if (scan.weak_count > 0) {
+        chosen = scan.weak;
+        gate_count = scan.weak_count;
+    }
+    if (gate_count > kMaxAidlGateLrs) gate_count = kMaxAidlGateLrs;
+    for (size_t i = 0; i < gate_count; ++i) {
+        aidl_gate_lrs[i] = chosen[i];
+        info("aidl_gate", static_cast<int>(i), static_cast<int>(chosen[i] - base));
+    }
+    if (gate_count == 0) info("aidl_gate_fallback", 2, 0);
+    __atomic_store_n(&aidl_gate_lr_count, static_cast<uint32_t>(gate_count),
+                     __ATOMIC_RELAXED);
     if (hook(target, reinterpret_cast<void*>(&route_is_aidl_enabled),
              &is_aidl_enabled_backup) != 0 || !is_aidl_enabled_backup) {
         if (is_aidl_enabled_backup) unhook(target);

@@ -24,8 +24,10 @@
 按 `docs/codec-switch-fix-plan.md` §4.9.5-(a) 落地：
 
 - 解析并 hook `_ZN9bluetooth5audio4a2dp15is_aidl_enabledEv`；
-- 在 hook 里读 `__builtin_return_address(0)`，**仅当 LR == libbluetooth_jni 基址 + 0x6ada30**
-  （即 StateOpened 处理 reconfig 完成事件的判定点）时返回 `false`，迫使 ROM 走 AOSP 分支
+- 在 hook 里读 `__builtin_return_address(0)`，仅当 LR 命中 **reconfig gate 调用点**时返回
+  `false`。gate 位置按 ROM 自适应：安装时扫描 libbluetooth_jni 可执行段里所有 `BL`
+  到 `is_aidl_enabled` 的调用点，按调用后指令形状（`tbz w0` + `adrp/ldrb/tbz` + 可选
+  `movz #0xbae`）识别；扫描不到才退回静态候选偏移（`0x6ada30` / `0x6adc4c`）。随后迫使 ROM 走 AOSP 分支
   `btif_a2dp_source_start_session()` → `setup_codec → start_session → report`，由 ROM 自己
   重建 HAL 会话；其它调用点原样透传；
 - 日志：`stage=module event=aidl_bypass_installed ...`，命中时
@@ -122,7 +124,9 @@ start_session 重建」节奏。
 | 日志事件 | 含义 |
 |---|---|
 | `stage=module event=aidl_bypass` | MIUI reconfig 私有旁路被推回 AOSP 分支 |
-| `stage=module event=aidl_other` | 未匹配 `0x6ada30` 的调用点 LR 诊断（前 4 次） |
+| `stage=module event=aidl_gate_scan` | gate 扫描结果：`a=`强匹配数 `b=`弱匹配数 |
+| `stage=module event=aidl_gate` | 选中的 gate 调用点 LR 相对基址偏移 |
+| `stage=module event=aidl_other` | 未匹配 gate 的调用点 LR 诊断（前 4 次） |
 | `stage=module event=aidl_bypass_installed` | `a=1` 符号定位 / `a=2` 调用点 BL 解码定位 |
 | `stage=l2hc_codec switch target=AAC/L2HC via=inplace` | 已写 codec 偏好 |
 | `stage=l2hc_codec switch target=... result=ok` | 目标 codec 已协商且写路径存活（含 `writes_delta`/`last_write_age`） |
@@ -135,9 +139,10 @@ start_session 重建」节奏。
 
 ## 5. 风险与回退
 
-- `is_aidl_enabled` hook 依赖 ROM 偏移 `LR == base + 0x6ada30`（本 ROM 由反汇编得到）。若系统
-  升级后偏移变化，hook 只会透传（`aidl_bypass` 不命中），App 仍会走物理重连兜底；不会破坏
-  其它调用点。可用 `persist.codecinjector.aidl_bypass=0` 完全关闭。
+- `is_aidl_enabled` hook 的 gate 调用点由运行时指令扫描定位，不依赖固定偏移；若系统升级后
+  指令形状变化导致扫描失败，会退回静态候选 `0x6ada30` / `0x6adc4c`，仍找不到时 hook 只会
+  透传（`aidl_bypass` 不命中），App 仍会走物理重连兜底；不会破坏其它调用点。可用
+  `persist.codecinjector.aidl_bypass=0` 完全关闭。
 - 华为原版渲染需要耳机端固件在 AAC 上启用独立空间音频（FreeClip 2 / FreeBuds 7i / Pro 5 等）；
   若耳机不支持，AAC 切换成功但无空间听感，可点码率档回到 L2HC 手机端渲染。
 - L2HC 下无法使用耳机端渲染（固件限制），此时空间音效自动由手机端 Dolby 阶段承接，功能不丢。

@@ -1,4 +1,50 @@
-# 编解码器切换自动恢复（2026-12-21，v1.0.9 / versionCode 134）
+# 编解码器切换自动恢复（2026-12-21，v1.0.10 / versionCode 135）
+
+## 2026-12-21 第二次真机日志分析（v1.0.9：AAC 能切换但无声）
+
+用户抓取的 `codecinjector_log2.txt`（19:13:50~19:14:43）证据链：
+
+1. **优先级修复已生效**：`switch target=AAC via=inplace hz=44100 prio=1200001` 后，
+   17.150 出现 `aidl_other a=2 b=7003212`（即 LR = `base + 0x6adc4c`），随后
+   `dolby stopped`、`l2hc_spatial engine=huawei_native ... codec=AAC`、`codec_cb` 报 AAC；
+   1.5 s 复核 `reached=true codec=AAC`。**AAC 确实协商成功**。
+2. **但写路径冻结**：复核时 `writes_delta=0 last_write_age=1551`，AVDT 不再有成功写 → 耳机无声。
+   原因：`is_aidl_enabled()` hook 已安装（`aidl_state=1`）且被调用（`aidl_calls` 递增），但
+   **LR 匹配失败**：
+   - `aidl_other a=1 b=7007796` = `0x6aee34`（`setCodecConfigPreference` 同步路径上的另一调用点）；
+   - `aidl_other a=2 b=7003212` = `0x6adc4c`（reconfig 完成判定 gate，**才是要拦的调用点**）；
+   - 代码写死的 `0x6ada30`（旧文档反汇编构建）与真机 gate 相差 `0x21c` → 永远不匹配 →
+     透传 `true` → ROM 继续走 MIUI 私有旁路「Reconfig done - Ignore calling startSession()」。
+3. **重连兜底链路本身正常**：`verify_failed attempt=1` → `l2hc_reconnect disconnect_sent` →
+   `connect_sent attempt=1` → `reconnected attempts=1` → `reapply target=AAC` →
+   `result=ok codec=AAC`。但重连后新连接先协商成 L2HC、再原地 reconfig 到 AAC，同样被 gate
+   冻住；且 `reapply` 时 `was_active=false`，复核只看 `reached` 就判 ok，掩盖了无声。
+4. 用户再点 640 切回 L2HC 同样走冻结路径（`result=ok ... last_write_age=18377`）。
+
+### 修复（`core/src/main/cpp/stack.cpp`）
+
+- **不再写死单一 LR**：`install_aidl_bypass()` 安装 hook 前，用 `dl_iterate_phdr` 扫描
+  `libbluetooth_jni.so` 所有可执行 `PT_LOAD` 段，找出全部 `BL` 目标 == `is_aidl_enabled` 的
+  调用点；再用调用后 10 条指令的形状识别 reconfig gate：
+  `tbz/tbnz w0,#0`（条件 2）+ `adrp + ldrb(UImm) + tbz/tbnz`（条件 3 读全局 bool）
+  + 可选 `movz w*, #0xBAE`（行号 2990，作为强匹配）。强匹配优先，否则用弱匹配；
+  扫描不到时回退静态候选 `{0x6ada30, 0x6adc4c}`。
+- 日志新增：`aidl_gate_scan a=<strong> b=<weak>`、`aidl_gate i=<n> b=<lr_off>`、
+  `aidl_gate_fallback`；命中后按原格式打印 `aidl_bypass n=.. lr_off=..`。
+- `resolve_aidl_target_by_call()` 的 BL 解码兜底也改为依次尝试两个候选偏移。
+- 版本 1.0.10 / versionCode 135。
+
+### 新一轮验收（装 v1.0.10 后重启蓝牙再抓）
+
+- 重启蓝牙后应看到 `aidl_gate_scan a=1 b=...`、`aidl_gate i=0 b=7003212`（即 0x6adc4c）；
+- 播放中点「头部跟踪」：应出现 `aidl_bypass n=1 lr_off=7003212`，1.5 s 后
+  `switch target=AAC result=ok codec=AAC was_active=true writes_delta=<非0> last_write_age=<800`，
+  且**不再出现** `l2hc_reconnect`；耳机应有声且为华为原版空间音频；
+- 再点 640：`switch target=L2HC` → `aidl_bypass` → `result=ok ... writes_delta=<非0>`，无需手动重连。
+
+---
+
+# 旧记录（v1.0.9）
 
 ## 2026-12-21 真机日志分析（v1.0.8 仍失败的原因）
 
