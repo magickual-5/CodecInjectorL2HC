@@ -55,6 +55,9 @@ void* is_aidl_enabled_backup;
 uintptr_t image_base;
 uint32_t aidl_bypass_hits;
 uint32_t aidl_other_calls;
+uint32_t aidl_hook_calls;
+int aidl_bypass_state;   // 0=未尝试 1=符号安装 2=BL解码安装 -1=被禁用 -2=不可用 -3=hook失败
+bool l2hc_select_allowed_flag = true;
 BaseConstruct base_construct;
 BaseDestroy base_destroy;
 SizedDelete sized_delete;
@@ -453,7 +456,7 @@ bool route_set_codec_config(void* self, const uint8_t* peer, bool is_cap, uint8_
     // make_config 正好写 12 字节（vendor codec 信息元素）。
     // 把这 12 字节清零，45 字节区域的其余部分不动。
     uint8_t config[12] = {0};
-    if (!plugin->make_config(self, peer, config)) return accepted;
+    if (!plugin->make_config(self, peer, config)) return false;
     memcpy(result, config, sizeof(config));
     if (logs_left(&vendor_logs)) {
         info("set_config_result", static_cast<int>(is_cap), plugin->index);
@@ -630,6 +633,7 @@ bool aidl_bypass_enabled() {
     return enabled;
 }
 bool route_is_aidl_enabled() {
+    __atomic_fetch_add(&aidl_hook_calls, 1U, __ATOMIC_RELAXED);
     const bool original = is_aidl_enabled_backup
             ? reinterpret_cast<IsAidlEnabled>(is_aidl_enabled_backup)() : true;
     if (!image_base) return original;
@@ -669,6 +673,7 @@ void* resolve_aidl_target_by_call(uintptr_t base) {
 void install_aidl_bypass(uintptr_t base) {
     image_base = base;
     if (!aidl_bypass_enabled()) {
+        aidl_bypass_state = -1;
         info("aidl_bypass_disabled", 0, 0);
         return;
     }
@@ -684,15 +689,18 @@ void install_aidl_bypass(uintptr_t base) {
         if (target) via = 2;  // 调用点 BL 解码
     }
     if (!target) {
+        aidl_bypass_state = -2;
         info("aidl_bypass_unavailable", 0, 0);
         return;
     }
     if (hook(target, reinterpret_cast<void*>(&route_is_aidl_enabled),
              &is_aidl_enabled_backup) != 0 || !is_aidl_enabled_backup) {
         if (is_aidl_enabled_backup) unhook(target);
+        aidl_bypass_state = -3;
         info("aidl_bypass_hook_failed", via, 0);
         return;
     }
+    aidl_bypass_state = via;
     info("aidl_bypass_installed", via,
          static_cast<int>((reinterpret_cast<uintptr_t>(target) - base) & 0xFFFF));
 }
@@ -827,6 +835,22 @@ int ms_since_last_write() {
     if (now == 0 || now <= at) return 0;
     const uint64_t age = now - at;
     return age > 0x7fffffffULL ? 0x7fffffff : static_cast<int>(age);
+}
+
+int aidl_bypass_status() {
+    return __atomic_load_n(&aidl_bypass_state, __ATOMIC_RELAXED);
+}
+
+unsigned long aidl_bypass_calls() {
+    return __atomic_load_n(&aidl_hook_calls, __ATOMIC_RELAXED);
+}
+
+bool l2hc_select_allowed() {
+    return __atomic_load_n(&l2hc_select_allowed_flag, __ATOMIC_RELAXED);
+}
+
+void set_l2hc_select_allowed(bool allowed) {
+    __atomic_store_n(&l2hc_select_allowed_flag, allowed, __ATOMIC_RELAXED);
 }
 
 int add_hook(void* target, void* replacement, void** backup) {

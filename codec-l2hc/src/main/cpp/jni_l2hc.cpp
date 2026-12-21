@@ -141,3 +141,21 @@ extern "C" __attribute__((visibility("default"), used)) JNIEXPORT jint JNICALL
 Java_io_github_wxxsfxyzm_codecinjector_l2hc_L2hcNative_nativeMsSinceLastWrite(JNIEnv*, jclass) {
     return static_cast<jint>(port::ms_since_last_write());
 }
+
+extern "C" __attribute__((visibility("default"), used)) JNIEXPORT jint JNICALL
+Java_io_github_wxxsfxyzm_codecinjector_l2hc_L2hcNative_nativeAidlBypassState(JNIEnv*, jclass) {
+    return static_cast<jint>(port::aidl_bypass_status());
+}
+
+// 用户请求 AAC 时临时让 L2HC 不参与 codec 选择（true=允许，默认）。
+extern "C" __attribute__((visibility("default"), used)) JNIEXPORT void JNICALL
+Java_io_github_wxxsfxyzm_codecinjector_l2hc_L2hcNative_nativeSetL2hcSelectable(
+        JNIEnv*, jclass, jboolean allowed) {
+    port::set_l2hc_select_allowed(allowed == JNI_TRUE);
+    port::info("l2hc_selectable", allowed == JNI_TRUE, 0);
+}
+
+extern "C" __attribute__((visibility("default"), used)) JNIEXPORT jlong JNICALL
+Java_io_github_wxxsfxyzm_codecinjector_l2hc_L2hcNative_nativeAidlHookCalls(JNIEnv*, jclass) {
+    return static_cast<jlong>(port::aidl_bypass_calls());
+}

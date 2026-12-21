@@ -30,8 +30,8 @@ android {
         applicationId "io.github.wxxsfxyzm.codecinjector"
         minSdk 37
         targetSdk 37
-        versionCode 133
-        versionName "1.0.8"
+        versionCode 134
+        versionName "1.0.9"
         ndk { abiFilters "arm64-v8a" }
         externalNativeBuild { cmake { arguments "-DANDROID_STL=c++_static" } }
     }

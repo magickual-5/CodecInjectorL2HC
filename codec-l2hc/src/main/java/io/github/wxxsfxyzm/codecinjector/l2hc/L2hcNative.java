@@ -104,4 +104,17 @@ final class L2hcNative {
      * 切换后该值持续很小才说明流活着（不依赖 A2dpService.isA2dpPlaying）。
      */
     static native int nativeMsSinceLastWrite();
+
+    /**
+     * L2HC 是否参与当前 codec 选择（默认 true）。请求切 AAC 时置 false，避免
+     * 槽位优先级 1200000 压过框架写偏好的 AAC(HIGHEST 1000000) 而永远选回 L2HC。
+     * 只跳过配置选择，本地 SEP 能力仍保留；切回 L2HC 前置回 true。
+     */
+    static native void nativeSetL2hcSelectable(boolean allowed);
+
+    /** aidl bypass 状态：1=符号安装 2=BL 解码安装 -1=禁用 -2=不可用 -3=hook 失败。 */
+    static native int nativeAidlBypassState();
+
+    /** aidl bypass hook 被调用总次数（0 表示目标函数从未被调用/未命中）。 */
+    static native long nativeAidlHookCalls();
 }

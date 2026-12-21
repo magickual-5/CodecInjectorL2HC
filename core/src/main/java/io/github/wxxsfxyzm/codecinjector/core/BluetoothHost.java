@@ -235,6 +235,17 @@ public final class BluetoothHost {
             throws ReflectiveOperationException {
         int priority = Math.max(BluetoothCodecConfig.CODEC_PRIORITY_HIGHEST,
                 source.getCodecPriority());
+        return codecConfig(source, sampleRate, priority);
+    }
+
+    /**
+     * 显式指定优先级的偏好配置。用于把标准 codec（AAC）切上来时压过注入的 L2HC
+     * 槽位优先级 1200000：否则 setCodecConfigPreference 只会把 AAC 写成
+     * HIGHEST(1000000)，栈仍按 1200000 选回 L2HC（真机日志：
+     * l2hc_codec switch target=AAC ... reached=false codec=L2HC）。
+     */
+    public static BluetoothCodecConfig codecConfig(BluetoothCodecConfig source, int sampleRate,
+            int priority) throws ReflectiveOperationException {
         BluetoothCodecConfig.Builder builder = new BluetoothCodecConfig.Builder()
                 .setExtendedCodecType(source.getExtendedCodecType())
                 .setCodecPriority(priority)

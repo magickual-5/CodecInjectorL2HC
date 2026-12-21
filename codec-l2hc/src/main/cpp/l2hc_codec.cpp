@@ -93,6 +93,7 @@ bool packet_timestamp(const uint8_t*, const uint8_t* data, uint32_t* timestamp) 
 // 保证选中的 CIE 和线上 SET_CONFIGURATION 永远一致。
 //
 bool make_config_adapter(const void* codec, const uint8_t* peer, uint8_t* result) {
+    if (!port::l2hc_select_allowed()) return false;
     const uint32_t want_hz = requested_rate_for(codec);
     // 把最终判据同步给 core 的 codec_info 路由，让 cfg 报出的采样率与
     // 这里生成的 CIE 严格一致；无请求/不支持值回落到 48k。

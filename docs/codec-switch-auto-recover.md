@@ -1,4 +1,31 @@
-# 编解码器切换自动恢复（2026-12-21，v1.0.8 / versionCode 133）
+# 编解码器切换自动恢复（2026-12-21，v1.0.9 / versionCode 134）
+
+## 2026-12-21 真机日志分析（v1.0.8 仍失败的原因）
+
+用户抓取的 `codecinjector_log.txt` 显示：每次点「头部跟踪」请求切 AAC 都停在
+`switch target=AAC via=inplace hz=44100 was_active=true` →
+`result=verify_failed codec=L2HC reached=false ...`，栈始终选回 L2HC。
+
+1. **AAC 偏好优先级低于 L2HC 注入槽位**：L2HC 槽位优先级 1200000；AAC 偏好写成
+   `CODEC_PRIORITY_HIGHEST = 1000000`，栈按最高优先级选 codec 时仍选 L2HC
+   （日志里 `switch target=AAC` 后紧接 `l2hc_rate_select` 与 `l2hc_encoder_init 96000`，
+   即重配仍是 L2HC 96k）。修复：新增 `preferPriority(status, candidate)` 取
+   `max(所有 selectable 优先级, 1200000) + 1`，经 `BluetoothHost.codecConfig(src, rate, prio)`
+   写入偏好；所有 L2HC 偏好写入（切换/重发/采样率/autoSelect）同步使用，日志新增 `prio=`。
+2. **aidl bypass hook 未被调用**：整段日志无 `aidl_bypass` / `aidl_other`，说明
+   `is_aidl_enabled()` 调用点 hook 没命中或未安装；同时 `session_restart` 虽触发但仍无法
+   恢复 AVDT 写路径（`write_req` 停止，`last_write_age` 持续增大）。新增
+   `nativeAidlBypassState()` / `nativeAidlHookCalls()`：启动时打印
+   `stage=l2hc_aidl_probe aidl_state=.. aidl_calls=..`，切换日志带 `aidl_state= aidl_calls=`，
+   用于区分「未安装(-2/-3)」「已安装(1/2)但未被调用」「被调用但 LR 不匹配(`aidl_other`)」。
+3. **双保险：请求 AAC 时让 L2HC 临时退出 codec 选择**：新增 `l2hc_select_allowed` 标志
+   （JNI `nativeSetL2hcSelectable`）。请求 AAC 时置 false：插件 `select_codec()`（非
+   capability 路径）返回 `kBadCodec`、`make_config_adapter` 返回 false，`route_set_codec_config`
+   随之返回 false，栈只能选 AAC；本地 SEP 能力（`is_capability=true`）仍正常构建，切回 L2HC
+   前恢复 true。这样即使框架把偏好优先级钳回 HIGHEST，AAC 也能真正生效。日志
+   `stage=module event=l2hc_selectable a=1|0`、`l2hc_select_skipped`。
+4. 次要：`persist.codecinjector.*` 属性默认不存在，`adb shell getprop | findstr codecinjector`
+   无输出是正常现象（模块只读取可选的调试开关，不写属性；设置存 SharedPreferences）。
 
 ## 问题现象
 

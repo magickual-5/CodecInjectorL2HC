@@ -23,6 +23,18 @@ void note_encoder_rate(uint32_t rate);
 // 恢复：不依赖 A2dpService.isA2dpPlaying（ROM 冻结时它仍可能报 true）。
 unsigned long write_ok_count();
 int ms_since_last_write();
+
+// aidl bypass 诊断：状态 1=符号安装 2=BL 解码安装 -1 禁用 -2 不可用 -3 hook 失败，
+// 以及 hook 函数被调用总次数（0 表示目标未命中/未被调用）。
+int aidl_bypass_status();
+unsigned long aidl_bypass_calls();
+
+// L2HC 是否参与当前 codec 选择（默认 true）。用户请求 AAC 时置 false：
+// L2HC 槽位优先级 1200000 高于框架写偏好的 HIGHEST(1000000)，仅靠偏好无法
+// 切到 AAC；置 false 后 L2HC 的 select_codec 返回失败，栈改选 AAC。
+// 仍保留 L2HC 的本地 SEP 能力构建（is_capability=true 不跳过）。
+bool l2hc_select_allowed();
+void set_l2hc_select_allowed(bool allowed);
 // L2HC 专用：记录速率并置 pending，触发 HAL 会话重建（见 docs/l2hc-isolation-plan.md）。
 void note_l2hc_encoder_rate(uint32_t rate);
 
