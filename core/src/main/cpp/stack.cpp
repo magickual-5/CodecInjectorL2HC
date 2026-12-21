@@ -11,6 +11,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <sys/system_properties.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "elf_symbols.h"
@@ -53,6 +54,7 @@ void* timestamp_backup;
 void* is_aidl_enabled_backup;
 uintptr_t image_base;
 uint32_t aidl_bypass_hits;
+uint32_t aidl_other_calls;
 BaseConstruct base_construct;
 BaseDestroy base_destroy;
 SizedDelete sized_delete;
@@ -65,8 +67,16 @@ unsigned int write_req_logs;
 unsigned long write_req_calls;   // total AVDT_WriteReqOpt invocations
 unsigned long write_req_ok;      // invocations returning 0
 unsigned long write_req_bad;     // invocations returning non-zero
+uint64_t write_req_ok_last_ms;   // monotonic ms of the last successful write (0 = never)
 bool l2hc_encoder_active;
 DolbyHalStage stage;
+
+uint64_t monotonic_ms() {
+    struct timespec ts {};
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return static_cast<uint64_t>(ts.tv_sec) * 1000ULL
+            + static_cast<uint64_t>(ts.tv_nsec) / 1000000ULL;
+}
 
 bool logs_left(unsigned int* counter) {
     return __atomic_fetch_add(counter, 1U, __ATOMIC_RELAXED) < 32U;
@@ -564,8 +574,13 @@ unsigned int route_write_req(uint8_t handle, void* packet, uint32_t timestamp,
                              uint8_t num, uint8_t opt) {
     auto original = reinterpret_cast<WriteReqOpt>(write_req_backup);
     unsigned int result = original(handle, packet, timestamp, num, opt);
-    if (result == 0) __atomic_fetch_add(&write_req_ok, 1UL, __ATOMIC_RELAXED);
-    else __atomic_fetch_add(&write_req_bad, 1UL, __ATOMIC_RELAXED);
+    if (result == 0) {
+        __atomic_fetch_add(&write_req_ok, 1UL, __ATOMIC_RELAXED);
+        const uint64_t now = monotonic_ms();
+        if (now != 0) __atomic_store_n(&write_req_ok_last_ms, now, __ATOMIC_RELAXED);
+    } else {
+        __atomic_fetch_add(&write_req_bad, 1UL, __ATOMIC_RELAXED);
+    }
     unsigned long total = __atomic_fetch_add(&write_req_calls, 1UL, __ATOMIC_RELAXED) + 1;
     // 记录最初几次调用、任何失败，以及每 200 包一次的定期快照
     // （足以看出发包点到底有没有被到达）。
@@ -617,14 +632,39 @@ bool aidl_bypass_enabled() {
 bool route_is_aidl_enabled() {
     const bool original = is_aidl_enabled_backup
             ? reinterpret_cast<IsAidlEnabled>(is_aidl_enabled_backup)() : true;
-    if (!original || !image_base || !aidl_bypass_enabled()) return original;
+    if (!image_base) return original;
     const uintptr_t caller = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
-    if (caller != image_base + kMiuiReconfigCallLr) return true;
+    const bool match = caller == image_base + kMiuiReconfigCallLr;
+    if (!match) {
+        const uint32_t n = __atomic_fetch_add(&aidl_other_calls, 1U, __ATOMIC_RELAXED) + 1;
+        if (n <= 4U) {
+            info("aidl_other", static_cast<int>(n),
+                 static_cast<int>(caller - image_base));
+        }
+        return original;
+    }
+    if (!original || !aidl_bypass_enabled()) return original;
     const uint32_t hits = __atomic_fetch_add(&aidl_bypass_hits, 1U, __ATOMIC_RELAXED) + 1;
     if (hits <= 8U || hits % 32U == 0U) {
         info("aidl_bypass", static_cast<int>(hits), static_cast<int>(caller - image_base));
     }
     return false;
+}
+// 从已知调用点 base + 0x6ada2c 的 BL 指令直接解码 is_aidl_enabled() 目标地址。
+// 这条路径不依赖符号表：ROM 剥离局部符号 / MiniDebugInfo 缺条目时仍能定位到
+// 那一个函数（只 hook 它并按调用点 LR 区分，其它调用点原样透传）。
+void* resolve_aidl_target_by_call(uintptr_t base) {
+    if (kMiuiReconfigCallLr < 4) return nullptr;
+    const uintptr_t call_site = base + kMiuiReconfigCallLr - 4;
+    const uint32_t insn = *reinterpret_cast<const uint32_t*>(call_site);
+    // AArch64 BL: 31..26 = 100101, imm26 << 2 是相对 call_site 的字节偏移。
+    if ((insn & 0xFC000000u) != 0x94000000u) return nullptr;
+    int32_t imm = static_cast<int32_t>(insn & 0x03FFFFFFu);
+    if (imm & 0x02000000) imm |= static_cast<int32_t>(~0x03FFFFFFu);
+    const intptr_t delta = static_cast<intptr_t>(imm) * 4;
+    const uintptr_t dest = call_site + static_cast<uintptr_t>(delta);
+    if (dest <= base || dest >= base + 0x08000000u) return nullptr;
+    return reinterpret_cast<void*>(dest);
 }
 void install_aidl_bypass(uintptr_t base) {
     image_base = base;
@@ -636,17 +676,25 @@ void install_aidl_bypass(uintptr_t base) {
     SymbolQuery query[] = {
         {"_ZN9bluetooth5audio4a2dp15is_aidl_enabledEv", &target},
     };
-    if (resolve_symbols(kImage, base, query, 1) != 1 || !target) {
+    int via = 0;
+    if (resolve_symbols(kImage, base, query, 1) == 1 && target) {
+        via = 1;  // 符号表 / MiniDebugInfo
+    } else {
+        target = resolve_aidl_target_by_call(base);
+        if (target) via = 2;  // 调用点 BL 解码
+    }
+    if (!target) {
         info("aidl_bypass_unavailable", 0, 0);
         return;
     }
     if (hook(target, reinterpret_cast<void*>(&route_is_aidl_enabled),
              &is_aidl_enabled_backup) != 0 || !is_aidl_enabled_backup) {
         if (is_aidl_enabled_backup) unhook(target);
-        info("aidl_bypass_hook_failed", 0, 0);
+        info("aidl_bypass_hook_failed", via, 0);
         return;
     }
-    info("aidl_bypass_installed", static_cast<int>(kMiuiReconfigCallLr & 0xFFFF), 0);
+    info("aidl_bypass_installed", via,
+         static_cast<int>((reinterpret_cast<uintptr_t>(target) - base) & 0xFFFF));
 }
 
 // Keeps the codecs whose encoder could be loaded.
@@ -766,6 +814,19 @@ void library_loaded(const char* name, void*) {
 void info(const char* event, int a, int b) {
     __android_log_print(ANDROID_LOG_WARN, "CodecInjector", "stage=module event=%s pid=%d a=%d b=%d",
                         event, getpid(), a, b);
+}
+
+unsigned long write_ok_count() {
+    return __atomic_load_n(&write_req_ok, __ATOMIC_RELAXED);
+}
+
+int ms_since_last_write() {
+    const uint64_t at = __atomic_load_n(&write_req_ok_last_ms, __ATOMIC_RELAXED);
+    if (at == 0) return 0x7fffffff;
+    const uint64_t now = monotonic_ms();
+    if (now == 0 || now <= at) return 0;
+    const uint64_t age = now - at;
+    return age > 0x7fffffffULL ? 0x7fffffff : static_cast<int>(age);
 }
 
 int add_hook(void* target, void* replacement, void** backup) {

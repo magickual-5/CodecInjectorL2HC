@@ -46,16 +46,21 @@ start_session 重建」节奏。
 | L2HC / 其它 | 手机端 Dolby 渲染（头姿 43/89 → PoseLink） | 开启 | 由 App 写 0 关闭 |
 | 任意 | 关 | 关闭 | App 写 0 |
 
-**codec 切换（`applyCodecRequest`，支持 `aac` 与 `l2hc`）**：
+**codec 切换（`applyCodecRequest`，支持 `aac` 与 `l2hc`，2026-12-21 更新）**：
 
 1. 从 `codecStatus` 的 selectable 能力里取候选（AAC 优先 48 kHz；L2HC 用保存的采样率并
    `setRatePreference`）；
-2. 原地 `setCodecConfigPreference`（标准框架路径；AAC 请求记录切换前 `isA2dpPlaying`）；
-3. 1.6 s 后 `verifyCodecSwitch()` 复核：目标 codec 是否命中 + 原本在播放时是否仍在播放
-   （`BluetoothHost.a2dpPlaying()` 反射 `A2dpService.isA2dpPlaying`，不可用时不做冻结判定）；
-4. 复核失败（hook 未命中或流仍冻结）→ 物理断开重连一次（`requestReconnect`），在
-   `CONNECTED` 后 900 ms 重新下发一次偏好（`reapplyCodecPreference`）；再失败则 `give_up`
-   不再循环重连。
+2. 原地 `setCodecConfigPreference`（标准框架路径；切换前用 native 最近成功 AVDT 写入时间
+   `streamActiveNow()` 记录 `wasActive` 与 `writesAtStart`）；
+3. 1.5 s 后 `verifyCodecSwitch()` 复核：目标 codec 命中 **且** 若原本在播放则本窗口内
+   `writes_delta > 0` 且 `last_write_age ≤ 800 ms`（`nativeWriteReqCount` /
+   `nativeMsSinceLastWrite`，不依赖会误报的 `isA2dpPlaying`）；
+4. 复核失败（hook 未命中或流仍冻结）→ `requestReconnect` 物理断开，断连后 700 ms 自动回连
+   （未连上每 2.3 s 重试，最多 4 次；断连事件丢失 1.8 s 兜底），`CONNECTED` 后 1.2 s
+   重新下发一次偏好（`reapplyCodecPreference`）；再失败则 `give_up` 不再循环重连；
+5. 成功路径立即清理 `reapplyOnReconnect`，避免后续无关重连时多余 reconfig 再次冻结流。
+
+详见 `docs/codec-switch-auto-recover.md`。
 
 日志：`stage=l2hc_codec switch target=AAC via=inplace ...`、
 `stage=l2hc_codec switch target=... result=ok / verify_failed ...`、
@@ -117,9 +122,12 @@ start_session 重建」节奏。
 | 日志事件 | 含义 |
 |---|---|
 | `stage=module event=aidl_bypass` | MIUI reconfig 私有旁路被推回 AOSP 分支 |
+| `stage=module event=aidl_other` | 未匹配 `0x6ada30` 的调用点 LR 诊断（前 4 次） |
+| `stage=module event=aidl_bypass_installed` | `a=1` 符号定位 / `a=2` 调用点 BL 解码定位 |
 | `stage=l2hc_codec switch target=AAC/L2HC via=inplace` | 已写 codec 偏好 |
-| `stage=l2hc_codec switch target=... result=ok` | 目标 codec 已协商且流仍在播放 |
+| `stage=l2hc_codec switch target=... result=ok` | 目标 codec 已协商且写路径存活（含 `writes_delta`/`last_write_age`） |
 | `stage=l2hc_codec switch target=... verify_failed` | 未命中/冻结，触发物理重连兜底 |
+| `stage=l2hc_reconnect ...` | 物理断开、自动回连与重试（`disconnect_sent`/`reconnected`/`connect_sent`） |
 | `stage=l2hc_spatial engine=huawei_native` | 手机端阶段关闭，空间由耳机端渲染 |
 | `stage=l2hc_spatial engine=phone_dolby` | L2HC 回退手机端 Dolby 阶段 |
 | `stage=spatial event=huawei_native ... confirmed=true` | 耳机 0x18 写入并回读确认 |

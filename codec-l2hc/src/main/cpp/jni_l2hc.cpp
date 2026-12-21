@@ -128,3 +128,16 @@ extern "C" __attribute__((visibility("default"), used)) JNIEXPORT jint JNICALL
 Java_io_github_wxxsfxyzm_codecinjector_l2hc_L2hcNative_nativeLastFragmentCount(JNIEnv*, jclass) {
     return static_cast<jint>(l2hc::last_fragment_count());
 }
+
+// A2DP 发包存活检测（任意 codec 通用）：AVDT_WriteReqOpt 成功累计次数与距最近一次
+// 成功发包的毫秒数。codec 切换后用它判断流是否真的恢复；ROM 冻结时 A2dpService 的
+// isA2dpPlaying 仍可能报 true，但写路径没有包。
+extern "C" __attribute__((visibility("default"), used)) JNIEXPORT jlong JNICALL
+Java_io_github_wxxsfxyzm_codecinjector_l2hc_L2hcNative_nativeWriteReqCount(JNIEnv*, jclass) {
+    return static_cast<jlong>(port::write_ok_count());
+}
+
+extern "C" __attribute__((visibility("default"), used)) JNIEXPORT jint JNICALL
+Java_io_github_wxxsfxyzm_codecinjector_l2hc_L2hcNative_nativeMsSinceLastWrite(JNIEnv*, jclass) {
+    return static_cast<jint>(port::ms_since_last_write());
+}

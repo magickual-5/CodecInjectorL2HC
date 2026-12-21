@@ -116,16 +116,21 @@ public final class L2hcFeature implements CodecFeature {
     private static final long RECONFIG_POLL_MS = 150L;       // 轮询间隔
     private static final int RECONFIG_FRAME_ALIVE_MS = 120;  // 距上帧 <=120ms 视为在出帧
     // 编解码器切换（App 触发的 L2HC ↔ AAC）：写完 preference 后等这么久再复核是否真的
-    // 落到目标 codec 且仍在播放；没达成（自愈 hook 未命中 / 流仍冻结）就物理重连再试一次。
-    private static final long CODEC_SWITCH_VERIFY_MS = 1600L;
+    // 落到目标 codec 且写路径仍在发包；没达成（自愈 hook 未命中 / 流仍冻结）就物理重连再试一次。
+    private static final long CODEC_SWITCH_VERIFY_MS = 1500L;
+    // 成功 AVDT 发包距今 <= 该值视为「正在播放」。切换前用它判断流是否本来活着；
+    // 切换后要求最后一次成功写入足够新，才能判定流真的恢复了。
+    private static final int STREAM_ACTIVE_GAP_MS = 500;
+    private static final int STREAM_ALIVE_AFTER_SWITCH_MS = 800;
     // 正在观察 reconfig 是否自愈的设备（避免重复投递观察任务）。
     private static final java.util.Set<String> reconfigObserving =
             ConcurrentHashMap.newKeySet();
-    // 等待物理重连的设备：断连后 800ms 自动回连；2.5s 兜底直接回连。
+    // 等待物理重连的设备：断连事件后 700ms 自动回连；若断连事件没来 1800ms 兜底。
     // 本 ROM 上原地重协商 codec（尤其 AAC↔L2HC、96k→48k）可能冻结 A2DP 写路径，
     // 物理断连重连是唯一确定能恢复 PCM/起流的路径（见 docs/codec-switch-fix-plan.md）。
-    private static final java.util.Set<String> reconnectPending =
-            ConcurrentHashMap.newKeySet();
+    private static final Map<String, Reconnect> reconnectPending = new ConcurrentHashMap<>();
+    // 已连接设备集合（供重连重试判断是否还需要继续 connect）。
+    private static final java.util.Set<String> connectedAddrs = ConcurrentHashMap.newKeySet();
     // codec 切换复核失败、等待回连后重新下发偏好的请求（按设备地址）。
     private static final Map<String, CodecSwitch> reapplyOnReconnect = new ConcurrentHashMap<>();
     // 当前手机端 Dolby 阶段是否启用（仅 L2HC 下且空间音效开启时为 true），用于去重日志。
@@ -135,11 +140,28 @@ public final class L2hcFeature implements CodecFeature {
     private static final class CodecSwitch {
         final boolean wantAac;
         final int rateHz;
+        boolean wasActive;
+        long writesAtStart;
         int attempts;
 
-        CodecSwitch(boolean wantAac, int rateHz) {
+        CodecSwitch(boolean wantAac, int rateHz, boolean wasActive, long writesAtStart) {
             this.wantAac = wantAac;
             this.rateHz = rateHz;
+            this.wasActive = wasActive;
+            this.writesAtStart = writesAtStart;
+        }
+    }
+
+    /** 一次物理重连的状态：断连后自动回连并有限重试。 */
+    private static final class Reconnect {
+        final BluetoothDevice device;
+        final String reason;
+        boolean disconnectSeen;
+        int connectAttempts;
+
+        Reconnect(BluetoothDevice device, String reason) {
+            this.device = device;
+            this.reason = reason;
         }
     }
 
@@ -724,24 +746,56 @@ public final class L2hcFeature implements CodecFeature {
                 broadcastState(context);
                 return;
             }
-            // 切之前记录是否在播放：切完后 isA2dpPlaying 从 true 变 false 就是流冻结。
-            final Boolean wasPlaying = wantAac ? host.a2dpPlaying(device) : Boolean.TRUE;
+            // 切之前记录流是否本来在发包：切完后用 AVDT 成功写计数/最近写时间判定
+            // 写路径是否真的恢复（不再依赖 isA2dpPlaying，ROM 冻结时它仍可能报 true）。
+            final boolean wasActive = streamActiveNow(host, device);
+            final long writesAtStart = writeCountSafe();
             host.setCodecConfigPreference(device,
                     BluetoothHost.codecConfig(candidate, rateMask));
             log("stage=l2hc_codec switch target=" + target + " via=inplace hz=" + rateHz
-                    + " was_playing=" + wasPlaying + " addr=" + addr);
-            verifyCodecSwitch(host, device, new CodecSwitch(wantAac, rateHz),
-                    wasPlaying, CODEC_SWITCH_VERIFY_MS);
+                    + " was_active=" + wasActive + " addr=" + addr);
+            verifyCodecSwitch(host, device,
+                    new CodecSwitch(wantAac, rateHz, wasActive, writesAtStart),
+                    CODEC_SWITCH_VERIFY_MS);
         } catch (Throwable error) {
             log("stage=l2hc_codec error=" + error);
         }
         broadcastState(context);
     }
 
-    /** 延迟复核一次 codec 切换结果；未达成则物理重连并在新连接上再试一轮。 */
+    /** 成功 AVDT 发包计数（任意 codec 通用）；native 不可用时返回 -1。 */
+    private static long writeCountSafe() {
+        try {
+            return L2hcNative.nativeWriteReqCount();
+        } catch (Throwable ignored) {
+            return -1L;
+        }
+    }
+
+    /** 距最近一次成功 AVDT 发包的毫秒数；native 不可用时返回 -1。 */
+    private static int lastWriteAgeSafe() {
+        try {
+            return L2hcNative.nativeMsSinceLastWrite();
+        } catch (Throwable ignored) {
+            return -1;
+        }
+    }
+
+    /** 当前是否真的在发包（播放中）。优先用 native AVDT 写时间，兜底才看 isA2dpPlaying。 */
+    private static boolean streamActiveNow(BluetoothHost host, BluetoothDevice device) {
+        final int age = lastWriteAgeSafe();
+        if (age >= 0) return age <= STREAM_ACTIVE_GAP_MS;
+        try {
+            final Boolean playing = host.a2dpPlaying(device);
+            return playing == null || playing;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /** 延迟复核一次 codec 切换结果；未达成或写路径冻结则自动物理重连并在新连接上再试一轮。 */
     private static void verifyCodecSwitch(final BluetoothHost host, final BluetoothDevice device,
-                                          final CodecSwitch pending, final Boolean wasPlaying,
-                                          final long delayMs) {
+                                          final CodecSwitch pending, final long delayMs) {
         host.handler.postDelayed(() -> {
             try {
                 final String target = pending.wantAac ? "AAC" : "L2HC";
@@ -753,23 +807,37 @@ public final class L2hcFeature implements CodecFeature {
                         ? (current != null && current.getCodecType()
                                 == BluetoothCodecConfig.SOURCE_CODEC_TYPE_AAC)
                         : (current != null && CODEC.matches(current));
-                final Boolean playing = pending.wantAac ? host.a2dpPlaying(device) : null;
-                final boolean streamOk = wasPlaying == null || !wasPlaying
-                        || playing == null || playing;
+                final long writesNow = writeCountSafe();
+                final int writeAge = lastWriteAgeSafe();
+                final long writesDelta = writesNow >= 0 && pending.writesAtStart >= 0
+                        ? writesNow - pending.writesAtStart : -1L;
+                boolean streamOk = true;
+                if (pending.wasActive) {
+                    if (writesNow >= 0 && pending.writesAtStart >= 0 && writeAge >= 0) {
+                        // 写路径恢复 = 本窗口内有新的成功发包，且最后一包足够新。
+                        streamOk = writesDelta > 0 && writeAge <= STREAM_ALIVE_AFTER_SWITCH_MS;
+                    } else {
+                        final Boolean playing = pending.wantAac
+                                ? host.a2dpPlaying(device) : null;
+                        streamOk = playing == null || playing;
+                    }
+                }
                 if (reached && streamOk) {
                     reapplyOnReconnect.remove(addr);
                     log("stage=l2hc_codec switch target=" + target + " result=ok codec="
-                            + currentCodecName + " playing=" + playing);
+                            + currentCodecName + " was_active=" + pending.wasActive
+                            + " writes_delta=" + writesDelta + " last_write_age=" + writeAge);
                     broadcastState(host.context);
                     return;
                 }
                 ++pending.attempts;
                 log("stage=l2hc_codec switch target=" + target
                         + " result=verify_failed codec=" + currentCodecName
-                        + " reached=" + reached + " was_playing=" + wasPlaying
-                        + " playing=" + playing + " attempt=" + pending.attempts);
+                        + " reached=" + reached + " was_active=" + pending.wasActive
+                        + " writes_delta=" + writesDelta + " last_write_age=" + writeAge
+                        + " attempt=" + pending.attempts);
                 if (pending.attempts == 1) {
-                    // 自愈 hook 没命中或流仍冻结：物理重连，新连接上重新下发偏好。
+                    // 自愈 hook 没命中或流仍冻结：自动物理重连，新连接上重新下发偏好。
                     reapplyOnReconnect.put(addr, pending);
                     requestReconnect(host, device, pending.wantAac
                             ? "codec_aac_fallback" : "codec_l2hc_fallback");
@@ -817,11 +885,13 @@ public final class L2hcFeature implements CodecFeature {
                 log("stage=l2hc_codec reapply target=" + target + " not_selectable=1 reason=" + reason);
                 return;
             }
+            pending.wasActive = streamActiveNow(host, device);
+            pending.writesAtStart = writeCountSafe();
             host.setCodecConfigPreference(device, BluetoothHost.codecConfig(candidate, rateMask));
             log("stage=l2hc_codec reapply target=" + target + " via=inplace hz=" + pending.rateHz
-                    + " reason=" + reason);
+                    + " was_active=" + pending.wasActive + " reason=" + reason);
             // 新连接上同样复核一次；再失败就放弃（attempts=2 → give_up）。
-            verifyCodecSwitch(host, device, pending, null, CODEC_SWITCH_VERIFY_MS);
+            verifyCodecSwitch(host, device, pending, CODEC_SWITCH_VERIFY_MS);
         } catch (Throwable error) {
             log("stage=l2hc_codec reapply_error=" + error);
             reapplyOnReconnect.remove(device.getAddress());
@@ -832,23 +902,52 @@ public final class L2hcFeature implements CodecFeature {
     private static void requestReconnect(BluetoothHost host, BluetoothDevice device,
                                          String reason) {
         final String addr = device.getAddress();
-        reconnectPending.add(addr);
+        final Reconnect state = new Reconnect(device, reason);
+        reconnectPending.put(addr, state);
+        connectedAddrs.remove(addr);
         try {
             host.disconnectA2dp(device);
             log("stage=l2hc_reconnect disconnect_sent reason=" + reason + " addr=" + addr);
         } catch (Throwable error) {
             log("stage=l2hc_reconnect disconnect_error reason=" + reason + " error=" + error);
         }
-        // 兜底：若断连事件没来（或已断开）2.5 秒后直接发起回连。
+        // 兜底：若断连事件没来（或设备已断开）1.8 秒后直接开始回连尝试。
         host.handler.postDelayed(() -> {
-            if (!reconnectPending.remove(addr)) return;
+            if (reconnectPending.get(addr) != state || state.disconnectSeen) return;
+            log("stage=l2hc_reconnect disconnect_event_missing reason=" + reason + " addr=" + addr);
+            scheduleConnectAttempt(host, state, 0L);
+        }, 1800L);
+    }
+
+    /** 回连尝试：失败/未连上时最多重试 4 次，避免一次 connect 被栈拒绝就永久卡死。 */
+    private static void scheduleConnectAttempt(BluetoothHost host, final Reconnect state,
+                                               long delayMs) {
+        final String addr = state.device.getAddress();
+        if (reconnectPending.get(addr) != state) return;
+        if (state.connectAttempts >= 4) {
+            reconnectPending.remove(addr, state);
+            log("stage=l2hc_reconnect connect_give_up reason=" + state.reason + " addr=" + addr);
+            return;
+        }
+        ++state.connectAttempts;
+        final int attempt = state.connectAttempts;
+        host.handler.postDelayed(() -> {
+            if (reconnectPending.get(addr) != state) return;
             try {
-                host.connectA2dp(device);
-                log("stage=l2hc_reconnect connect_sent fallback=1 addr=" + addr);
+                host.connectA2dp(state.device);
+                log("stage=l2hc_reconnect connect_sent reason=" + state.reason
+                        + " attempt=" + attempt + " addr=" + addr);
             } catch (Throwable error) {
-                log("stage=l2hc_reconnect connect_error fallback=1 error=" + error);
+                log("stage=l2hc_reconnect connect_error reason=" + state.reason
+                        + " attempt=" + attempt + " error=" + error);
             }
-        }, 2500L);
+            // 2.3 秒后仍未连上则继续下一次尝试（连接可能在断开清理窗口内被栈拒绝）。
+            host.handler.postDelayed(() -> {
+                if (reconnectPending.get(addr) != state) return;
+                if (connectedAddrs.contains(addr)) return;
+                scheduleConnectAttempt(host, state, 0L);
+            }, 2300L);
+        }, delayMs);
     }
 
     /**
@@ -1138,30 +1237,36 @@ public final class L2hcFeature implements CodecFeature {
         // 引擎按当前 codec 自动选择：AAC=华为原版（耳机端），L2HC=手机端 Dolby。
         log("stage=l2hc_spatial restored=" + spatialMode);
         syncSpatialEngine();
-        // 物理重连应答：主动断开后（恢复音频 / codec 切换兜底）自动把设备连回来。
+        // 物理重连应答：主动断开后（恢复音频 / codec 切换兜底）自动把设备连回来，
+        // 若一次 connect 未成功则有限次重试，不要求用户再点「重连音频链路」。
         host.addConnectionListener((device, state) -> {
             if (device == null) return;
             final String addr = device.getAddress();
-            if (state == BluetoothProfile.STATE_DISCONNECTED && reconnectPending.contains(addr)) {
-                host.handler.postDelayed(() -> {
-                    if (!reconnectPending.remove(addr)) return;
-                    try {
-                        host.connectA2dp(device);
-                        log("stage=l2hc_reconnect connect_sent addr=" + addr);
-                    } catch (Throwable error) {
-                        log("stage=l2hc_reconnect connect_error=" + error);
-                    }
-                }, 800L);
+            if (state == BluetoothProfile.STATE_DISCONNECTED) {
+                connectedAddrs.remove(addr);
+                final Reconnect pending = reconnectPending.get(addr);
+                if (pending != null) {
+                    pending.disconnectSeen = true;
+                    log("stage=l2hc_reconnect disconnected reason=" + pending.reason
+                            + " addr=" + addr);
+                    scheduleConnectAttempt(host, pending, 700L);
+                }
                 return;
             }
             if (state == BluetoothProfile.STATE_CONNECTED) {
+                connectedAddrs.add(addr);
+                final Reconnect done = reconnectPending.remove(addr);
+                if (done != null) {
+                    log("stage=l2hc_reconnect reconnected reason=" + done.reason
+                            + " attempts=" + done.connectAttempts + " addr=" + addr);
+                }
                 // codec 切换复核失败后走物理重连：新连接建立再补发一次偏好。
                 final CodecSwitch pending = reapplyOnReconnect.get(addr);
                 if (pending != null) {
                     host.handler.postDelayed(() -> {
                         CodecSwitch waiting = reapplyOnReconnect.get(addr);
                         if (waiting != null) reapplyCodecPreference(host, device, waiting, "reconnect");
-                    }, 900L);
+                    }, 1200L);
                 }
             }
         });

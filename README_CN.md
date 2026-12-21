@@ -1,4 +1,4 @@
-# CodecInjector
+# Simple FreeClip2 L2HC（原 CodecInjector）
 
 [中文](README_CN.md) | [English](README.md)
 
@@ -44,34 +44,46 @@
 - **高码率断续的驱动层流量控制。** 三档都能出帧之后，640 仍断续、960 几乎不可听，根因在蓝牙栈的发送队列：`btif_a2dp_source_enqueue_callback` 发现 `tx_audio_queue` 超过 28 帧会把整队 28 帧（约 300 ms）全部清空，而 640/960 帧大（813/1213 B，960 还要拆 2 片），空口重传或 2.4G 共存时消费端落后就会涨满。驱动层现在按栈每 tick 传入的队列长度做水位护栏：队列 ≥24 帧主动丢当前帧（`Packetizer::skip` 推进 RTP 时间戳，让耳机做 10 ms 丢帧隐藏，栈永远到不了 28）；**不再限制补帧**——这台 ROM 的音频 tick 实测约 92 次/秒，必须靠每次最多补 2 帧（`kMaxDuePerTick=2`）才能维持 100 帧/秒的 RTP 时钟，曾经加过的「队列 ≥6 只发 1 帧」软限流会让生产速率掉到 ~92 帧/秒、耳机缓冲每秒净流失约 80 ms，正是 640 档余下周期性断续的根因，已删除；`pacing_clock` 按「发出 + 主动丢弃」的 slot 数推进。遥测 `l2hc_transport` 的 `a`=每 ~10 秒窗口实际发出帧数（健康 ≈1024）、`b`=窗口内主动丢帧数（健康 0），`l2hc_queue_peak` 为队列峰值与累计丢帧；另有 `l2hc_encode_time`、`l2hc_peer_link`。详见 `docs/high-bitrate-driver-flow-control.md`。
 - **分片续片头 + pacing 平滑（2026-12-20，修复 960 右耳电流声并继续优化 640）。** 栈（`bta_av_data_path`）按 `stream_mtu`（= `peer_mtu - 12`，常见 660）把超长媒体包切成多个 RTP 兼容分片时只切字节、不会给续片补 L2HC payload 头。960 帧 1200 B 被切 2 片（660+541），第二片开头缺少 `0x00` 续片头，帧尾（右声道/高频残差）整体错位 → 真机表现为「左耳正常、右耳电流声」；640 帧 800 B 在 `stream_mtu=660` 时同样被切 2 片，是尾部 141 B 错位造成发毛/断续的来源。现在 `Packetizer::emit()` 在交给栈前就按 `stream_mtu` 预置每片头（`[0x01][帧前 mtu-1 B][0x00][后续…]`），仍是一帧只入队一个 `BT_HDR`，栈切出的每片都恰好以正确头开头；`stream_mtu ≥ 814` 时 640 为单片不受影响。同时 pacing 的 `due` 取整改为四舍五入（`kPacingRoundNearest`），19 ms tick 空档立即补 2 帧，消除周期性 19 ms 帧间隔。新增 `l2hc_frame_frags` 遥测与界面「帧形状 · 栈分 N 片」显示。详见 `docs/l2hc-fragment-header-and-pacing-fix.md`。
 
-### 空间音效与头部追踪（L2HC 下手机端渲染，2026-12-20 最终方案）
+### 空间音效与头部追踪（华为原版 + L2HC 回退，2026-12-21 最终方案）
 
-**结论：不再为了空间音效把 L2HC 切到 AAC。** 真机证明本 ROM 上「播放中原地重协商 codec」
-（`setCodecConfigPreference`，L2HC→AAC 或 96k→48k）会让 A2DP 写路径冻结：耳机无声、播放器
-继续走，之后点任何选项都无效，只能物理重连（`docs/codec-switch-fix-plan.md`）。而华为独立
-空间音频的耳机端渲染在 L2HC 下并不生效（开启时固件只允许 AAC）。因此 L2HC 下改由**手机端**
-完成空间渲染：
+**默认使用华为原版「独立空间音频」：耳机端渲染 + 耳机 IMU 头部跟踪，只在 AAC 链路上生效。**
+开启头部跟踪 / 固定模式时，App 请求蓝牙进程把链路切到 AAC（`setCodecConfigPreference`），
+然后通过 SPP 写 `0x18=1/2` 与场景帧 `0x18/0x03`；L2HC 下固件不支持耳机端空间渲染，此时
+空间音效自动由**手机端** Dolby 阶段承接（`L2HC 编码前` 与 SSC/AAC-ELD 共用 `port::spatial()`）：
 
-- **渲染**：`L2HC 编码前` 与 SSC/AAC-ELD 共用 `port::spatial()` 的 Dolby Spatializer 阶段。
-  仅在空间模式 1（头部跟踪）/ 2（固定）时随 L2HC 会话启动；关闭时不启动，640/960 高码率
-  路径零额外开销。手机把 packed 24-bit PCM 解成 Q8.23、渲染后再压回 24-bit 交给 vendor 编码器。
-- **头姿**：App 在同一 SPP 会话里发 `0x18=0` 关闭耳机固件渲染（避免二次处理），再发 `43/88`
-  使能耳机 IMU，读 `43/89` 四元数并按 headup 的欧拉角约定换算成 yaw/pitch，经 `PoseLink`
-  （`L2hcFeature.poseSources()` 放行独立 App 包名）送进蓝牙进程 `NativeBridge.setYaw/setPitch`，
-  驱动 Dolby 阶段的头随动。
-- **模式**：`关闭` 停阶段并释放 SPP；`头部跟踪` 常驻 SPP 维持 43/89 流，看门狗在 2.5 s 没有
-  头姿样本时重发 `43/88`；`固定` 姿态归零、不开头姿流并释放 SPP。
-- **链路恢复**：App 不再发送任何 AAC 切换，并把「编解码器」固定为 L2HC。若检测到链路停在
-  AAC（旧版本/开发者选项遗留）会请求蓝牙进程**物理断开+回连**以 L2HC 重建；状态卡新增
-  「重连音频链路（无声时恢复）」按钮，任何原因导致耳机无声时可一键重建 A2DP 流。
+- **渲染**：L2HC 下由手机端 Dolby Spatializer 渲染，PCM 解成 Q8.23、渲染后再压回 24-bit 交给
+  vendor 编码器；仅在空间模式 1/2 时随 L2HC 会话启动，关闭时零额外开销。头姿由 App 从
+  耳机 `43/88`+`43/89` 读取后经 `PoseLink` 送进蓝牙进程驱动 Dolby 阶段。
+- **模式**：`关闭 / 头部跟踪 / 固定`，另可选场景音效（默认 / 有声剧场 / 电影院 / 音乐厅）。
+  `关闭` 写耳机 `0x18=0` 并释放 SPP；`固定` 耳机端固定声场 / L2HC 下手机端姿态归零；
+  `头部跟踪` 维持头姿流。
+- **链路切换自动恢复**：codec 切换（L2HC ↔ AAC）走原地重协商，native 层 `is_aidl_enabled()`
+  调用点 hook 把 MIUI 私有「Reconfig done - Ignore calling startSession()」旁路推回 AOSP
+  会话重建路径，**不再需要手动点「重连音频链路」**。切换后 1.5 s 用真实 AVDT 成功写时间
+  复核（`nativeWriteReqCount` / `nativeMsSinceLastWrite`，不依赖会误报的 `isA2dpPlaying`），
+  失败才自动物理重连并在新连接上重新下发偏好（最多 1 轮兜底）。状态卡的
+  「重连音频链路（无声时恢复）」按钮仅作为偶发异常时的兜底。
+- 协议层仍保留此前的纠正：`2BB4 feature 0x0B` 是来电头动控制（点头接听/摇头拒接），与空间
+  音频无关，不再发送。详见 `docs/huawei-native-spatial.md` 与 `docs/codec-switch-auto-recover.md`。
 
-协议层仍保留此前的纠正：`2BB4 feature 0x0B` 是来电头动控制（点头接听/摇头拒接），与空间
-音频无关，不再发送；`feature 0x18` 是空间模式（0/1/2），但在手机端渲染方案下 App 恒写 0。
-详见 `docs/l2hc-phone-side-spatial.md`。
+#### LSPosed 模块与 App 的关系（不打开 App 是否有作用）
+
+本模块是 **LSPosed 静态作用域模块**（作用域含 `com.android.bluetooth`、`com.android.settings`、
+`com.xiaomi.bluetooth` 等），代码运行在蓝牙进程内，**不需要打开 App 才生效**：
+
+- **不打开 App 也生效的部分**：码率喜好（`target_kbps` / `quality_mode`）、采样率偏好
+  （`rate_hz`）、空间模式（`spatial_mode`）都持久化在蓝牙进程的 device-protected 存储里；
+  每次蓝牙进程启动 / 重新加载模块时自动恢复并作用于编码器与 A2DP 会话。也就是说，耳机
+  连上后 L2HC / 采样率 / 码率设置、`aidl_bypass` 自愈 hook 都在工作。
+- **需要 App（或系统设置）触发一次的部分**：华为耳机 SPP 写入（`0x18`、场景、`43/88` 头姿
+  使能）、L2HC ↔ AAC 码链切换、以及基于耳机 IMU 的头姿读取，都是由 App 页面操作后发广播
+  给蓝牙进程执行的。App 不需要常驻后台；操作完成后即可划掉。若从不打开 App，系统仍按上次
+  保存的模式与码率播放，但**不会**自动替你去切 AAC 或在耳机上开启空间音效。详见
+  `docs/lsp-module-behavior.md`。
 
 #### 独立 App（推荐，无需进开发者选项）
 
-安装后桌面会出现 **CodecInjector** 图标，一个页面即可完成全部切换：
+安装后桌面会出现 **Simple FreeClip2 L2HC** 图标，一个页面即可完成全部切换：
 
 - **码率**：`自适应 / 320 / 640 / 960 kbps`，经广播交给蓝牙进程作用于 L2HC 编码器；
   状态卡同时显示「请求码率」「编码器实际码率」「Codec 内部码率」和「推流状态」——
@@ -89,17 +101,19 @@
   **640 档约 800 B、960 档约 1200 B，包数应恒为 1**；若显示多包，说明封包又被切片了。
   这两项与 `b949e8a` 的整体优化配套，详见 `docs/packet-fragmentation-and-spatial-reassert-fix.md`。
 - **链路格式（等同开发者选项）**：`采样率 44.1 / 48.0 / 88.2 / 96.0 kHz`、`位深 24-bit`
-  （L2HC 固定 24-bit，即开发者选项的 24bit 项）。编解码器固定 L2HC：点 AAC 只提示原因、
-  不发切换请求（本 ROM 原地 L2HC↔AAC 重协商会冻结 A2DP → 耳机无声，见
-  `docs/codec-switch-fix-plan.md`）；采样率切换仍走 `setCodecConfigPreference`；状态行实时显示
-  「当前链路：编解码器 · 采样率 · 位深」。640 档流控见 `docs/high-bitrate-driver-flow-control.md`。
-- **空间音效（手机端渲染）**：`关闭 / 头部跟踪 / 固定`。选「头部跟踪」时手机端 Dolby 阶段
-  介入 L2HC 编码前渲染，耳机只负责通过 `43/88`+`43/89` 提供 IMU 四元数头姿（经 `PoseLink`
-  实时写入阶段）；转向时空间卡里的 yaw/pitch 实时变化证明链路正常。选「关闭/固定」会释放
-  SPP 会话；「固定」姿态归零。**全程不切 codec、不重协商**，所以不会再把声音弄没。
-- **无声恢复**：状态卡新增「重连音频链路（无声时恢复）」按钮，触发蓝牙进程物理断开并自动
-  回连 A2DP，用于恢复任何原因冻结的音频流；若链路停在 AAC，App 打开时也会自动请求这样
-  重连回 L2HC。详见 `docs/l2hc-phone-side-spatial.md`。
+  （L2HC 固定 24-bit，即开发者选项的 24bit 项）。编解码器可在 `L2HC / AAC` 之间切换
+  （空间音效开启时自动切到 AAC 启用华为原版耳机端渲染），原地重协商由 native 的
+  `is_aidl_enabled()` hook 自愈，1.5 s 内自动复核；若仍失败则自动物理重连后重新下发偏好，
+  **无需手动点重连**。状态行实时显示「当前链路：编解码器 · 采样率 · 位深」。
+  640 档流控见 `docs/high-bitrate-driver-flow-control.md`。
+- **空间音效（华为原版 + 手机端回退）**：`关闭 / 头部跟踪 / 固定`，另有场景音效
+  （默认 / 有声剧场 / 电影院 / 音乐厅）。AAC 链路由耳机端固件渲染 + 耳机 IMU 头部跟踪
+  （App 写 `0x18` 三态与场景帧并回读确认）；L2HC 下自动回退手机端 Dolby 阶段，头姿经
+  `PoseLink` 实时写入。转向时空间卡里的 yaw/pitch 实时变化证明链路正常。
+- **无声恢复**：状态卡「重连音频链路（无声时恢复）」按钮，触发蓝牙进程物理断开并自动
+  回连 A2DP（带最多 4 次回连重试），**仅用于偶发异常兜底**；正常切换 codec 会自动完成，
+  不再要求每次切换后手动点击。详见 `docs/huawei-native-spatial.md` 与
+  `docs/codec-switch-auto-recover.md`。
 
 需要授予「蓝牙连接」权限并保持 LSPosed 模块启用。选择会写入本地偏好，重开即恢复。三态帧
 （关 `5A0009002BB401011802010060ED` / 头部跟踪 `...0170CC` / 固定 `...0240AF`）已与

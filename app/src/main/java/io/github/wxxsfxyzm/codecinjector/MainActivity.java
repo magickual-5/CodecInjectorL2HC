@@ -79,6 +79,10 @@ public final class MainActivity extends Activity {
     private static final long SPATIAL_APPLY_THROTTLE_MS = 800L;
     // AAC 华为原版：每 8 秒核一次耳机回读的模式，被耳机重置就重写。
     private static final long NATIVE_CHECK_GAP_MS = 8000L;
+    // codec 切换完成后等音频流稳定再写耳机 SPP（起流瞬间耳机固件会重置空间模式）。
+    private static final long SPATIAL_CODEC_SETTLE_MS = 1500L;
+    // 等 AAC 链路生效的最长时间；超时后不再空等，交给引擎回退/用户重试。
+    private static final long AAC_WAIT_TIMEOUT_MS = 6000L;
 
     private static final String PREFS = "codecinjector_app";
     private static final String PREF_KBPS = "bitrate_kbps";
@@ -165,6 +169,9 @@ public final class MainActivity extends Activity {
     private boolean aacRequestInFlight;
     private int autoAacAttempts;
     private long lastCodecRequestAtMs;
+    // 最近一次看到链路 codec 变化的时间，用于延迟 SPP 写入，避免起流抖动冲掉耳机设置。
+    private long lastCodecChangeAtMs;
+    private Runnable spatialSettleRunnable;
 
     @Override protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -358,9 +365,10 @@ public final class MainActivity extends Activity {
             setPreferAac(false);
             autoAacAttempts = 0;
             requestCodec(CODEC_L2HC);
-            status.setText("码率请求已发送：" + kbpsLabel(kbps) + "；正在切回 L2HC"
+            status.setText("码率请求已发送：" + kbpsLabel(kbps) + "；正在自动切回 L2HC"
                     + (selectedSpatial != HuaweiSpatial.MODE_OFF
-                            ? "（空间音效改由手机端 Dolby 渲染）" : ""));
+                            ? "（空间音效改由手机端 Dolby 渲染）" : "")
+                    + "，通常约 1 秒内完成");
             maybeApplySpatial();
         } else {
             status.setText("码率请求已发送：" + kbpsLabel(kbps)
@@ -386,7 +394,7 @@ public final class MainActivity extends Activity {
                 // 华为原版独立空间音频只在 AAC 上由耳机端渲染：先把链路切到 AAC。
                 requestCodec(CODEC_AAC);
                 status.setText("已请求切到 AAC 以启用华为原版空间音效（耳机端渲染 + 耳机 IMU 头部跟踪）；"
-                        + "切换期间声音可能短暂中断");
+                        + "切换自动完成，通常约 1 秒");
             } else {
                 status.setText("已开启华为原版空间音效（" + HuaweiSpatial.label(mode)
                         + " · 耳机端渲染）；正在写入耳机 0x18…");
@@ -439,11 +447,26 @@ public final class MainActivity extends Activity {
         final String engine = currentEngineKey();
         final String key = currentCodec + "|" + mode + "|" + scene + "|" + engine;
         if (key.equals(appliedSpatialKey)) return;
+        final long now = System.currentTimeMillis();
+        if (preferAac && mode != HuaweiSpatial.MODE_OFF && !isAac(currentCodec)
+                && now - lastCodecRequestAtMs < AAC_WAIT_TIMEOUT_MS) {
+            // 正在等链路切到 AAC：先不要写手机端 0x18=0 或开 SPP，避免切换期间
+            // 打断重协商 / 耳机在起流瞬间把刚写的设置清掉。
+            spatialResult.setText("正在切换到 AAC（华为原版空间音效需要 AAC 链路）…");
+            return;
+        }
+        if (lastCodecChangeAtMs > 0 && now - lastCodecChangeAtMs < SPATIAL_CODEC_SETTLE_MS) {
+            // 刚发生 codec 切换：等流稳定后再写耳机，避免起流阶段写入被耳机重置。
+            if (spatialSettleRunnable == null) spatialSettleRunnable = this::maybeApplySpatial;
+            handler.removeCallbacks(spatialSettleRunnable);
+            handler.postDelayed(spatialSettleRunnable,
+                    SPATIAL_CODEC_SETTLE_MS - (now - lastCodecChangeAtMs) + 50L);
+            return;
+        }
         if (spatialApplyBusy) {
             pendingSpatialKey = key;
             return;
         }
-        final long now = System.currentTimeMillis();
         if (now - lastSpatialApplyAtMs < SPATIAL_APPLY_THROTTLE_MS) {
             pendingSpatialKey = key;
             handler.postDelayed(this::maybeApplySpatial, SPATIAL_APPLY_THROTTLE_MS + 100L);
@@ -863,7 +886,11 @@ public final class MainActivity extends Activity {
                     fragmentCount = intent.getIntExtra(EXTRA_FRAGMENT_COUNT, 0);
                     lastFrameMs = intent.getIntExtra(EXTRA_LAST_FRAME_MS, Integer.MAX_VALUE);
                     String codec = intent.getStringExtra(EXTRA_CURRENT_CODEC);
-                    if (codec != null) currentCodec = codec;
+                    if (codec != null && !codec.equalsIgnoreCase(currentCodec)) {
+                        // codec 变了（L2HC ↔ AAC）：记录时间，SPP 写入延后到流稳定之后。
+                        lastCodecChangeAtMs = System.currentTimeMillis();
+                        currentCodec = codec;
+                    }
                     currentRateHz = intent.getIntExtra(EXTRA_CURRENT_RATE_HZ, 0);
                     currentBits = intent.getIntExtra(EXTRA_CURRENT_BITS, 0);
                     stateReceived = true;

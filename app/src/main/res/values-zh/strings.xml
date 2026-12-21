@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">CodecInjector</string>
+    <string name="app_name">Simple FreeClip2 L2HC</string>
     <string name="app_subtitle">L2HC 码率与华为空间音效控制</string>
     <string name="module_description">为 HyperOS 4 带来 Galaxy Buds 的 SSC、AirPods 的 AAC-ELD 与华为耳机的 L2HC 2.0，支持杜比空间音频与头部追踪。</string>
 

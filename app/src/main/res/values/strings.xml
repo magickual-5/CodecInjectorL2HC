@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">CodecInjector</string>
+    <string name="app_name">Simple FreeClip2 L2HC</string>
     <string name="app_subtitle">L2HC bitrate &amp; Huawei spatial audio control</string>
     <string name="module_description">SSC for Galaxy Buds, AAC-ELD for AirPods and L2HC 2.0 for Huawei earbuds on HyperOS 4, with Dolby spatial audio and head tracking.</string>
 

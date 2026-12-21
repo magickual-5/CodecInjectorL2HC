@@ -17,6 +17,12 @@ DolbyHalStage& spatial();
 
 // 通用 rate 上报：只记录 PCM 速率，不再触发 HAL 会话重建（SSC/AAC-ELD 走这条）。
 void note_encoder_rate(uint32_t rate);
+
+// A2DP 发包存活检测：AVDT_WriteReqOpt 返回成功的累计次数，以及距最近一次成功
+// 发包的毫秒数（从未成功返回 0x7fffffff）。codec 切换后用它判断流是否真的
+// 恢复：不依赖 A2dpService.isA2dpPlaying（ROM 冻结时它仍可能报 true）。
+unsigned long write_ok_count();
+int ms_since_last_write();
 // L2HC 专用：记录速率并置 pending，触发 HAL 会话重建（见 docs/l2hc-isolation-plan.md）。
 void note_l2hc_encoder_rate(uint32_t rate);
 

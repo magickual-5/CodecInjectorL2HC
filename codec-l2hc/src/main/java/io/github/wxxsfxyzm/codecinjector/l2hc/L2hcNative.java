@@ -92,4 +92,16 @@ final class L2hcNative {
      * RTP 兼容分片（共享 timestamp、仅末片置 marker）。
      */
     static native int nativeLastFragmentCount();
+
+    /**
+     * A2DP 成功发包（AVDT_WriteReqOpt 返回 0）累计次数，任意 codec 通用。
+     * 与 {@link #nativeMsSinceLastWrite()} 一起判断 codec 切换后写路径是否真的恢复。
+     */
+    static native long nativeWriteReqCount();
+
+    /**
+     * 距最近一次成功 A2DP 发包的毫秒数；从未发包返回 0x7fffffff。
+     * 切换后该值持续很小才说明流活着（不依赖 A2dpService.isA2dpPlaying）。
+     */
+    static native int nativeMsSinceLastWrite();
 }
